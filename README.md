@@ -9,16 +9,30 @@ parameter files) directly, plus SLMP (3E binary) online access. Built and tested
 
 ## Install
 
-Requires Windows, Python 3.11+, and GX Works3 installed (parameter names are read from its
-`ParameterDB.db` under `C:\Program Files (x86)\MELSOFT\GPPW3\Service\Native`).
+Requires Windows, GX Works3 installed (parameter names are read from its `ParameterDB.db` under
+`C:\Program Files (x86)\MELSOFT\GPPW3\Service\Native`) and Claude Code.
+
+**Quick (uv):** install [uv](https://docs.astral.sh/uv/) (`powershell -c "irm https://astral.sh/uv/install.ps1 | iex"`), then
 
 ```
-git clone <this repo> gx3-mcp
+claude mcp add gx3 --scope user -- uvx --from git+https://github.com/Anisyo/gx3-mcp gx3-mcp
+```
+
+Update later with `uvx --refresh --from git+https://github.com/Anisyo/gx3-mcp gx3-mcp` (or just restart
+Claude Code after `uv cache clean gx3-mcp`).
+
+**From source (Python 3.11+):**
+
+```
+git clone https://github.com/Anisyo/gx3-mcp.git
 cd gx3-mcp
 python -m venv .venv
 .venv\Scripts\pip install -e .
 claude mcp add gx3 --scope user -- <full path>\gx3-mcp\.venv\Scripts\gx3-mcp.exe
 ```
+
+Check with `/mcp` in Claude Code: `gx3` should be connected. To allow online writes / RUN-STOP add
+`-e GX3MCP_ALLOW_PLC_WRITE=1` after `--scope user`.
 
 ## Workflow
 
