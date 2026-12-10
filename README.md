@@ -31,6 +31,10 @@ python -m venv .venv
 claude mcp add gx3 --scope user -- <full path>\gx3-mcp\.venv\Scripts\gx3-mcp.exe
 ```
 
+`gx3_add_objects` / `gx3_rebuild` / `gx3_export_xml` drive GX Works3's 32-bit COM interface and need a
+32-bit Python (no packages): `uv python install cpython-3.12-windows-x86` (found automatically) or set
+`GX3MCP_PY32` to its python.exe.
+
 Check with `/mcp` in Claude Code: `gx3` should be connected. To allow online writes / RUN-STOP add
 `-e GX3MCP_ALLOW_PLC_WRITE=1` after `--scope user`.
 
@@ -52,6 +56,8 @@ Close the project in GX Works3 before editing it with the MCP.
 | CPU / module parameters | `params_sections`, `params_get`, `params_set`, `module_params`, `module_param_set` |
 | Ethernet: External Device Configuration | `ext_devices`, `ext_device_edit` (SLMP, Socket, MELSOFT, Broadcast, Predefined protocol, MODBUS/TCP on RJ71EN71) |
 | Ethernet: Simple CPU Communication | `simple_cpu_comm`, `simple_cpu_comm_edit` (Read/Write, on request / fixed interval, MELSEC, MODBUS/TCP, other vendors) |
+| New structs / FBs / programs / global labels | `gx3_add_objects` (through GX Works3's own OpenIF interface, runs GX hidden), `gx3_rebuild`, `gx3_export_xml` |
+| System configuration | `module_config`, `module_config_set` (main base / power supply) |
 | Online (SLMP) | `plc_info`, `plc_read`, `plc_write`, `plc_run_stop` |
 
 Online writes and RUN/STOP are refused unless the server runs with `GX3MCP_ALLOW_PLC_WRITE=1`.
@@ -67,8 +73,8 @@ Online writes and RUN/STOP are refused unless the server runs with `GX3MCP_ALLOW
 
 ## Limits
 
-- New POUs, program files, labels, FBs and modules can't be created (the project tree file
-  `_Project.txc` is encrypted). Create them once in GX Works3, then fill them with the MCP.
+- Structs, FBs (ST / LD), programs with their program file and global labels (incl. device assignment)
+  are created through GX Works3 itself (`gx3_add_objects`). New modules still have to be added in GX Works3.
 - Compiling and downloading stay in GX Works3.
 - Rungs with instructions whose MIL form is unknown (`$MOV`, `BKCMP`, `S.xxx` …) are written as LD only;
   that POU's MIL is cleared and GX Works3 regenerates it on Rebuild All.

@@ -4,6 +4,7 @@ Edits are made in a working copy of the project; nothing touches the .gx3 until 
 (which writes a timestamped .bak.gx3 first and refuses if GX Works3 has the file locked).
 After saving, open the project in GX Works3 and run Convert > Rebuild All before writing to the PLC.
 """
+import json
 import os
 import re
 import struct
@@ -11,7 +12,7 @@ import struct
 from mcp.server.mcpserver import MCPServer
 
 from . import comments as cmt
-from . import ethcfg, instdb, params
+from . import ethcfg, instdb, openif, params, unitcfg
 from .project import Project, ProjectError
 from .slmp import Slmp, is_bit
 
@@ -245,6 +246,86 @@ def module_param_set(path: str, file: str, table: str, label: str, value: str, x
 # ------------------------------------------------------------------ Ethernet tables
 def _sec(e, what):
     raise ProjectError(f'{what} exists in several sections {e.args[0]}; nothing changed - retry with section=')
+
+
+def _drop_cache(*paths):
+    for x in paths:
+        k = os.path.normcase(os.path.abspath(x))
+        p = OPEN.pop(k, None)
+        if p:
+            p.close()
+
+
+@mcp.tool()
+def gx3_add_objects(path: str, spec: dict, save_as: str = '') -> str:
+    """Create new structures, FBs, programs (with their program file) and global labels through GX Works3
+    itself (OpenIF COM, GX Works3 must be installed; runs hidden, ~1-2 min), then Rebuild All and save.
+    spec = {structs:[{name, members:[{name,type,comment}]}],
+            fbs:[{name, language:'ST'|'LD', file:'FBFILE', inputs/outputs/inouts/locals:[{name,type,comment}], body}],
+            programs:[{name, language:'ST'|'LD', file:<program file, default name>, execution:'scan'|'fixed'|..., locals, body}],
+            labels:[{name, type, comment, address:'D100'}]}
+    body: ST text, or for LD the IL as in ladder_write (one instruction per line, e.g. 'LD i_En', 'OUT tOn K5', 'LD tOn.S').
+    Types: BOOL INT DINT WORD DWORD REAL LREAL TIME STRING(n) TIMER COUNTER, 'INT[0..9]', struct or FB names.
+    Default writes in place after a .bak.gx3 copy; give save_as for a new file (recommended)."""
+    src = os.path.abspath(path)
+    k = os.path.normcase(src)
+    if k in OPEN and OPEN[k].changed:
+        raise ProjectError(f'{path} has unsaved MCP edits: call gx3_save first')
+    r = openif.add(src, spec, save_as)
+    _drop_cache(src, r.get('target', src))
+    reb = next((s for s in r.get('steps', []) if s['op'] == 'rebuild'), {})
+    head = 'OK' if r.get('ok') else 'FAILED'
+    out = [f"{head}: {r.get('target')}",
+           f"rebuild: errors {reb.get('errors')}, warnings {reb.get('warnings')}, compiled {reb.get('compiled')}"]
+    if r.get('missing'):
+        out.append(f"not created: {r['missing']}")
+    if r.get('error'):
+        out.append(r['error'])
+    if not r.get('ok'):
+        out.append('steps: ' + json.dumps(r.get('steps', [])))
+        out.append('Rebuild errors are listed in GX Works3 (open the file > Convert > Rebuild All).')
+    return '\n'.join(out)
+
+
+@mcp.tool()
+def gx3_export_xml(path: str, xml_path: str) -> str:
+    """Export the whole project as PLCopen XML through GX Works3 (OpenIF): POUs, FBs, structs, labels, comments."""
+    r = openif.run_job(os.path.abspath(path), [{'op': 'export', 'xml': os.path.abspath(xml_path)}])
+    return json.dumps(r)
+
+
+@mcp.tool()
+def gx3_rebuild(path: str, save: bool = True) -> str:
+    """Rebuild All through GX Works3 (OpenIF), optionally save. Returns error/warning counts."""
+    k = os.path.normcase(os.path.abspath(path))
+    if k in OPEN and OPEN[k].changed:
+        raise ProjectError(f'{path} has unsaved MCP edits: call gx3_save first')
+    ops = [{'op': 'rebuild'}] + ([{'op': 'save'}] if save else [])
+    r = openif.run_job(os.path.abspath(path), ops)
+    _drop_cache(path)
+    return json.dumps(r)
+
+
+@mcp.tool()
+def module_config(path: str) -> str:
+    """System configuration: main base / power supply and the modules mounted in the slots
+    (System Parameter > I/O Assignment). An empty base list stops GX Works3 from opening Module Configuration."""
+    p = P(path)
+    sec, bases, mods = unitcfg.read(p.dir)
+    out = [sec]
+    out += [f"base {b['index']}: {b['base'] or '(none)'} {b['slots']} slots, power {b['power'] or '(none)'}" for b in bases] or ['base: (not set)']
+    out += [f'slot module: {m}' for m in mods]
+    return '\n'.join(out)
+
+
+@mcp.tool()
+def module_config_set(path: str, base: str = 'R35B', power: str = 'R61P') -> str:
+    """Set the main base and power supply. base: R33B | R35B | R38B | R312B | R310RB;
+    power: R61P | R62P | R63P | R64P | R63RP | R64RP. Adding new modules still needs GX Works3."""
+    p = P(path)
+    sec, msg = unitcfg.base_set(p.dir, base, power)
+    p.changed.add(sec)
+    return f'{sec}: {msg}. Not saved yet: call gx3_save.'
 
 
 @mcp.tool()
