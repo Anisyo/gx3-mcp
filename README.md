@@ -1,0 +1,73 @@
+# gx3-mcp — MCP server for GX Works3 projects (no GUI automation)
+
+Reads and edits Mitsubishi GX Works3 project files (`.gx3`, a zip of SQLite DBs and `*.w3pa`
+parameter files) directly, plus SLMP (3E binary) online access. Built and tested on iQ-R (R04 / R04EN / R120).
+
+> Unofficial. Not affiliated with Mitsubishi Electric. **Always work on a copy of your project**
+> (`gx3_save` also writes a timestamped `.bak.gx3`), and check every result in GX Works3 before
+> writing it to a PLC.
+
+## Install
+
+Requires Windows, Python 3.11+, and GX Works3 installed (parameter names are read from its
+`ParameterDB.db` under `C:\Program Files (x86)\MELSOFT\GPPW3\Service\Native`).
+
+```
+git clone <this repo> gx3-mcp
+cd gx3-mcp
+python -m venv .venv
+.venv\Scripts\pip install -e .
+claude mcp add gx3 --scope user -- <full path>\gx3-mcp\.venv\Scripts\gx3-mcp.exe
+```
+
+## Workflow
+
+1. `gx3_open` a copy of the project → read/edit with the tools below → `gx3_save`.
+2. Open the saved file in GX Works3 → **Convert > Rebuild All** (expect 0 errors) → Write to PLC.
+
+Close the project in GX Works3 before editing it with the MCP.
+
+## Tools
+
+| Area | Tools |
+|---|---|
+| Project | `gx3_open`, `gx3_save`, `gx3_close` |
+| Ladder (as IL text) | `ladder_read`, `ladder_write`, `ladder_delete`, `ladder_find`, `instruction_info` |
+| ST | `st_read`, `st_write` |
+| Comments / labels | `comments_read`, `comments_write`, `labels_list` |
+| CPU / module parameters | `params_sections`, `params_get`, `params_set`, `module_params`, `module_param_set` |
+| Ethernet: External Device Configuration | `ext_devices`, `ext_device_edit` (SLMP, Socket, MELSOFT, Broadcast, Predefined protocol, MODBUS/TCP on RJ71EN71) |
+| Ethernet: Simple CPU Communication | `simple_cpu_comm`, `simple_cpu_comm_edit` (Read/Write, on request / fixed interval, MELSEC, MODBUS/TCP, other vendors) |
+| Online (SLMP) | `plc_info`, `plc_read`, `plc_write`, `plc_run_stop` |
+
+Online writes and RUN/STOP are refused unless the server runs with `GX3MCP_ALLOW_PLC_WRITE=1`.
+
+## Verified in GX Works3
+
+- MCP-written ladder (contacts, compare, MPS/MPP, INV, MEP, OUT T, +, DMOVP, $MOV, SET) and an IP
+  change → Rebuild All 0 errors / 0 warnings.
+- External Device Configuration add/delete/set (15 connections) and Simple CPU Communication
+  Read + Write rows (MODBUS/TCP and iQ-R targets) → parameter Check "No error found".
+- Ladder round trip (MIL → IL → MIL) on three real projects: 367/367, 1992/2057 and 43/47 rungs
+  (remaining differences are layout-only).
+
+## Limits
+
+- New POUs, program files, labels, FBs and modules can't be created (the project tree file
+  `_Project.txc` is encrypted). Create them once in GX Works3, then fill them with the MCP.
+- Compiling and downloading stay in GX Works3.
+- Rungs with instructions whose MIL form is unknown (`$MOV`, `BKCMP`, `S.xxx` …) are written as LD only;
+  that POU's MIL is cleared and GX Works3 regenerates it on Rebuild All.
+- ST write is not yet verified on an R project. FBD and SFC are detected but not editable yet.
+- External Device Configuration: after an edit, the drawn layout is reset and GX Works3 redraws
+  it from the connection table (icons are re-placed automatically).
+
+## Tests
+
+`roundtrip_test.py <extracted project dir>` and `roundtrip_ld.py <extracted project dir>` run the
+ladder round trip on an unzipped `.gx3`.
+
+## Credits
+
+Format notes from [LegnA12's gx3 MCP](https://github.com/LegnA12/gx3-mcp) (MIT) helped with the ST block layout
+and label type codes.

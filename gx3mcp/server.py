@@ -1,0 +1,388 @@
+"""gx3-mcp: GX Works3 project (.gx3) editor + SLMP online access, no GUI automation.
+
+Edits are made in a working copy of the project; nothing touches the .gx3 until gx3_save
+(which writes a timestamped .bak.gx3 first and refuses if GX Works3 has the file locked).
+After saving, open the project in GX Works3 and run Convert > Rebuild All before writing to the PLC.
+"""
+import os
+import re
+import struct
+
+from mcp.server.mcpserver import MCPServer
+
+from . import comments as cmt
+from . import ethcfg, instdb, params
+from .project import Project, ProjectError
+from .slmp import Slmp, is_bit
+
+mcp = MCPServer('gx3')
+OPEN = {}
+ALLOW_PLC_WRITE = os.environ.get('GX3MCP_ALLOW_PLC_WRITE') == '1'
+
+
+def P(path):
+    key = os.path.normcase(os.path.abspath(path))
+    if key not in OPEN:
+        OPEN[key] = Project(os.path.abspath(path))
+    return OPEN[key]
+
+
+def _rungs(text):
+    """IL text -> list of rungs. Rungs are separated by blank lines; '//' starts a comment."""
+    out, cur = [], []
+    for line in text.replace('\r', '').split('\n'):
+        line = re.sub(r'\s*//.*$', '', line).strip()
+        if not line:
+            if cur:
+                out.append(cur)
+                cur = []
+            continue
+        cur.append(line)
+    if cur:
+        out.append(cur)
+    return out
+
+
+# ------------------------------------------------------------------ project
+@mcp.tool()
+def gx3_open(path: str) -> str:
+    """Open a GX Works3 .gx3 project (works on a temp copy) and summarise CPU, POUs, modules, unsaved edits."""
+    p = P(path)
+    lines = [f'project: {p.path}', f'CPU: {p.cpu()}', f'unsaved edits: {sorted(p.changed) or "none"}', 'POUs:']
+    for x in p.pous():
+        lines.append(f"  {x['name']:<24} {x['lang']:<8} {x['kind']}")
+    mods = params.module_dbs(p.dir)
+    if mods:
+        lines.append('module parameter DBs:')
+        lines += [f"  {m['file']}: {m['model']} head {m['head_io']} slot {m['slot']}" for m in mods]
+    if any(x['kind'].startswith('unknown') for x in p.pous()):
+        lines.append('note: POU names come from converted data; for "?hash" POUs run Rebuild All once in GX Works3.')
+    return '\n'.join(lines)
+
+
+@mcp.tool()
+def gx3_save(path: str, save_as: str = '') -> str:
+    """Write the edited project. Default overwrites `path` after a timestamped .bak.gx3 backup;
+    give save_as to write a new file instead (recommended for revisions, e.g. ..._R3.gx3)."""
+    p = P(path)
+    if save_as and os.path.exists(save_as):
+        raise ProjectError(f'{save_as} exists; choose a new name')
+    out, bak = p.save(save_as or None)
+    return f'saved {out}' + (f' (backup {bak})' if bak else '') + \
+        '\nNext: open in GX Works3 > Convert > Rebuild All, check 0 errors, then Online > Write to PLC.'
+
+
+@mcp.tool()
+def gx3_close(path: str) -> str:
+    """Drop the working copy (unsaved edits are lost)."""
+    key = os.path.normcase(os.path.abspath(path))
+    p = OPEN.pop(key, None)
+    if p:
+        lost = sorted(p.changed)
+        p.close()
+        return 'closed' + (f'; discarded edits to {lost}' if lost else '')
+    return 'not open'
+
+
+# ------------------------------------------------------------------ ladder
+@mcp.tool()
+def ladder_read(path: str, pou: str, start: int = 0, count: int = 200) -> str:
+    """Read a ladder POU as IL (Mitsubishi instruction list), one block per rung, numbered from 0."""
+    rs = P(path).ld_rungs(pou)
+    out = []
+    for i, r in enumerate(rs[start:start + count], start):
+        tag = {1: ' (statement)', 4: ' (FB call)', 5: ' (END)'}.get(r['blocktype'], '')
+        out.append(f'# rung {i}{tag}\n' + '\n'.join(r['il']))
+    return f'{len(rs)} rungs\n\n' + '\n\n'.join(out)
+
+
+@mcp.tool()
+def ladder_write(path: str, pou: str, il: str, mode: str = 'append', at: int = -1, count: int = -1) -> str:
+    """Write ladder rungs given as IL. Rungs are separated by a blank line.
+    Supported: LD/LDI/LDP/LDF/AND*/OR*, compare contacts (LD= AND<> OR>= ... with D/E prefixes),
+    ANB/ORB/MPS/MRD/MPP, INV/MEP/MEF, OUT (incl. OUT T0 K10), SET/RST/PLS/PLF/FF, MC/MCR,
+    any GX Works3 instruction by name (MOV, DMOVP, BMOV, +, E*, $MOV, BKCMP=, CALL, FOR/NEXT, CJ P10 ...),
+    devices (X10 Y20 M0 D100 W1.A K4M0 D0Z1 R0 ZR0), constants (K H E "text"),
+    labels incl. struct members and arrays (st.a[3]) that already exist in the project.
+    mode: append (before END) | replace (whole POU) | insert (before rung `at`) | overwrite (rungs at..at+count-1)."""
+    p = P(path)
+    rungs = _rungs(il)
+    n, note = p.ld_write(pou, rungs, mode, None if at < 0 else at, None if count < 0 else count)
+    return f'{n} rungs written to {pou} ({mode}){note}. Not saved yet: call gx3_save.'
+
+
+@mcp.tool()
+def ladder_delete(path: str, pou: str, start: int, count: int = 1) -> str:
+    """Delete rungs start..start+count-1 (0-based, END is never deleted)."""
+    return f'deleted {P(path).ld_delete(pou, start, count)} rungs'
+
+
+@mcp.tool()
+def ladder_find(path: str, text: str) -> str:
+    """Cross-reference: find a device/label/instruction (regex) in all ladder POUs."""
+    p, rx, out = P(path), re.compile(text, re.I), []
+    for x in p.pous():
+        if x['lang'] != 'Ladder':
+            continue
+        for i, r in enumerate(p.ld_rungs(x['name'])):
+            hits = [l for l in r['il'] if rx.search(l)]
+            if hits:
+                out.append(f"{x['name']} rung {i}: " + ' | '.join(hits))
+    return '\n'.join(out[:400]) or 'not found'
+
+
+@mcp.tool()
+def instruction_info(name: str) -> str:
+    """Operand types of a GX Works3 instruction from the installed GX Works3 instruction library."""
+    s = instdb.sig(name)
+    if not s:
+        return f'{name}: not found in {instdb.MLIB}'
+    return f'{name}: MIL {s[0]} / LD {s[1]} / execution {"pulse" if s[2] == "p" else "normal"} / operands {s[3]}'
+
+
+# ------------------------------------------------------------------ ST
+@mcp.tool()
+def st_read(path: str, pou: str) -> str:
+    """Read an ST POU body."""
+    return '\n\n'.join(d.replace('\r\n', '\n') for _, d in P(path).st_text(pou))
+
+
+@mcp.tool()
+def st_write(path: str, pou: str, text: str, old: str = '') -> str:
+    """Replace an ST POU body (old empty) or replace one unique snippet `old` with `text`.
+    The POU's compiled MIL is cleared; GX Works3 recompiles it on Rebuild All."""
+    P(path).st_write(pou, text, old or None)
+    return 'ST updated. Not saved yet: call gx3_save.'
+
+
+# ------------------------------------------------------------------ comments / labels
+def _dc(p, write=False):
+    names = [n for n in os.listdir(p.dir) if n.endswith('_DC.db')]
+    if not names:
+        raise ProjectError('project has no device comment DB')
+    return p.db(names[0], write)
+
+
+@mcp.tool()
+def comments_read(path: str, device_prefix: str = '', pattern: str = '', limit: int = 500) -> str:
+    """Read device comments. device_prefix e.g. 'X', 'W', 'D'; pattern = regex on text or device."""
+    c = _dc(P(path))
+    rows = cmt.read(c, pattern or None, device_prefix or None, limit)
+    c.close()
+    return '\n'.join(f'{d}\t{t}' for d, t in rows) or 'none'
+
+
+@mcp.tool()
+def comments_write(path: str, items: dict[str, str]) -> str:
+    """Write device comments: {"X0": "PB START", "W0.1": "...", "D100": ""} (empty text deletes)."""
+    c = _dc(P(path), True)
+    n = cmt.write(c, items)
+    c.close()
+    return f'{n} comments written. Not saved yet: call gx3_save.'
+
+
+@mcp.tool()
+def labels_list(path: str, kind: str = 'global') -> str:
+    """List labels: kind = global | program-local | struct | FB | all."""
+    L = P(path).labels
+    if not L:
+        return 'no LabelData.db'
+    rows = L.listing(None if kind == 'all' else kind)
+    return '\n'.join(f"{r['name']}\t{r['type']}\t{r['cls']}\t{r['device']}\t{r['comment']}" for r in rows) or 'none'
+
+
+# ------------------------------------------------------------------ parameters
+@mcp.tool()
+def params_sections(path: str) -> str:
+    """List parameter files (*.w3pa: CPU, system, module/Ethernet ...) with their dominant group."""
+    return '\n'.join(f"{s['file']}\t{s['group']}\t{s['size']} B\t{', '.join(s['hints'])}"
+                     for s in params.sections(P(path).dir))
+
+
+@mcp.tool()
+def params_get(path: str, pattern: str = '', section: str = '') -> str:
+    """Read parameters by node-name regex, e.g. 'ENET.*(Ip|Subnet|Gateway)', 'PCRas', 'Timer'.
+    Names come from GX Works3's ParameterDB (NID_...)."""
+    rows = params.listing(P(path).dir, pattern or None, section or None)
+    return '\n'.join(f"{r['section']}\t{r['name']}\t{r['value']}" for r in rows[:600]) or 'none'
+
+
+@mcp.tool()
+def params_set(path: str, name: str, value: str, section: str = '') -> str:
+    """Set one parameter (exact NID name or 0x node id). IPs as dotted text, bools 0/1, numbers as text.
+    If the node exists in several files (CPU port vs RJ71EN71) give `section` (file name from params_sections).
+    Verify afterwards in GX Works3 (parameter dialog + Rebuild All)."""
+    p = P(path)
+    try:
+        done = params.set_value(p.dir, name, value, section or None)
+    except params.AmbiguousParam as e:
+        raise ProjectError(f'{name} exists in several sections {e.args[0]}; nothing changed - retry with section=')
+    for f, _, _ in done:
+        p.changed.add(f)
+    return '\n'.join(f'{f}: {o} -> {n}' for f, o, n in done) + '\nNot saved yet: call gx3_save.'
+
+
+@mcp.tool()
+def module_params(path: str, file: str = '', pattern: str = '') -> str:
+    """Intelligent/IO module parameter DBs. No file: list modules. With file: rows (table, label, index, value)."""
+    root = P(path).dir
+    if not file:
+        return '\n'.join(f"{m['file']}\t{m['model']}\thead {m['head_io']}\tslot {m['slot']}\t{m['tables']}"
+                         for m in params.module_dbs(root)) or 'no module parameter DBs'
+    rows = params.module_rows(root, file, None, pattern or None)
+    return '\n'.join(f"{r['table']}\t{r['label']}[{r['x']},{r['y']}]\t{r['value']}" for r in rows[:800])
+
+
+@mcp.tool()
+def module_param_set(path: str, file: str, table: str, label: str, value: str, x: int = 1, y: int = 1) -> str:
+    """Set one module parameter row (see module_params for table/label/index)."""
+    p = P(path)
+    params.module_set(p.dir, file, table, label, value, x, y)
+    p.changed.add(file)
+    return 'set. Not saved yet: call gx3_save.'
+
+
+# ------------------------------------------------------------------ Ethernet tables
+def _sec(e, what):
+    raise ProjectError(f'{what} exists in several sections {e.args[0]}; nothing changed - retry with section=')
+
+
+@mcp.tool()
+def ext_devices(path: str, section: str = '') -> str:
+    """External Device Configuration (Ethernet Configuration) of the CPU built-in port or an RJ71EN71 port.
+    Without section lists which parameter files carry the table."""
+    root = P(path).dir
+    if not section:
+        tabs = ethcfg.tables(root, ethcfg.ENET_EXT)
+        if len(tabs) != 1:
+            return 'sections with External Device Configuration:\n' + '\n'.join(f'{f}\t{n} rows' for f, n in tabs)
+    sec, rows = ethcfg.ext_read(root, section or None)
+    head = f'{sec}\nNo\tmethod\tproto\topen\tPLC port\tdevice IP\tdevice port'
+    return head + '\n' + '\n'.join(
+        f"{r['no']}\t{r['method']}\t{r['protocol']}\t{r['open']}\t{r['plc_port']}\t{r['device_ip']}\t{r['device_port']}"
+        for r in rows)
+
+
+@mcp.tool()
+def ext_device_edit(path: str, action: str, section: str = '', no: int = 0, method: str = 'SLMP',
+                    protocol: str = 'TCP', open_method: str = '', plc_port: int = 0, device_ip: str = '',
+                    device_port: int = 0) -> str:
+    """Edit External Device Configuration. action: add | set (replace row `no`) | delete (row `no`) | clear.
+    method: SLMP | Socket | MELSOFT | PredefinedProtocol | BroadcastSend | MODBUS/TCP (RJ71EN71) |
+    FixedBuffer(Procedure) | FixedBuffer(NoProcedure) (RJ71EN71) or a number. open_method: Active | Unpassive |
+    Fullpassive (TCP). PLC port 1-4999 or 5010-65534. Active/Fullpassive/UDP also need device_ip + device_port.
+    Rows are renumbered automatically. GX Works3 redraws the configuration picture when the dialog is opened."""
+    p = P(path)
+    try:
+        sec, msg = ethcfg.ext_write(p.dir, action, section or None, no or None, method, protocol,
+                                    open_method or None, plc_port or None, device_ip, device_port or None)
+    except params.AmbiguousParam as e:
+        _sec(e, 'External Device Configuration')
+    p.changed.add(sec)
+    return f'{sec}: {msg}. Not saved yet: call gx3_save.'
+
+
+@mcp.tool()
+def simple_cpu_comm(path: str, section: str = '') -> str:
+    """Simple CPU Communication settings (CPU built-in port or RJ71EN71): one line per setting."""
+    root = P(path).dir
+    if not section:
+        tabs = ethcfg.tables(root, ethcfg.ENET_SCPU)
+        if len(tabs) != 1:
+            return 'sections with Simple CPU Communication:\n' + '\n'.join(f'{f}\t{n} settings' for f, n in tabs)
+    sec, rows = ethcfg.scpu_read(root, section or None)
+    out = [sec]
+    for r in rows:
+        mode = f"every {r['interval_ms']} ms" if r['fixed'] else 'on request'
+        out.append(f"{r['no']}: {r['pattern']} {mode} | {r['target']} {r['ip']}:{r['port']} (host port {r['host_port']}, "
+                   f"conn {r['conn']}) | bits {r['bit_points']} {r['local_bit']}<->{r['remote_bit']} | words "
+                   f"{r['word_points']} {r['local_word']}<->{r['remote_word']} | timeout {r['timeout_ms']} ms, "
+                   f"retries {r['retries']}, monitor {r['monitor_s']} s, option {r['option']} | {r['comment']}")
+    return '\n'.join(out)
+
+
+@mcp.tool()
+def simple_cpu_comm_edit(path: str, action: str, section: str = '', no: int = 0, fields: dict | None = None) -> str:
+    """Edit Simple CPU Communication. action: add | set (row `no`) | delete (row `no`) | clear.
+    fields (add: target, ip, points and devices required; set: only what changes): pattern read|write,
+    fixed 0 (on request)|1 (fixed interval), interval_ms, target (e.g. 'MODBUS/TCP', 'iQ-R (Ethernet module)',
+    'SIEMENS S7', 'KEYENCE KV', 'OMRON' or the id), ip, port (default per target, MODBUS 502), host_port
+    (auto for non-MELSEC targets), bit_points, word_points, local_bit, local_word, remote_bit, remote_word
+    (devices as GX shows them: 'D3424', 'M96', MODBUS 'Holding Register768' / 'Input Register0' / 'Coil0' /
+    'Input0'), timeout_ms (default 1000), retries (3), monitor_s (fixed interval, default 30),
+    option (MODBUS unit ID, default 1), comment.
+    Read: remote -> local (remote is GX's Source column); write: local -> remote (Destination column).
+    Connection numbers are recomputed per remote IP:port."""
+    p = P(path)
+    try:
+        sec, msg = ethcfg.scpu_write(p.dir, action, section or None, no or None, fields or {})
+    except params.AmbiguousParam as e:
+        _sec(e, 'Simple CPU Communication')
+    p.changed.add(sec)
+    return f'{sec}: {msg}. Not saved yet: call gx3_save.'
+
+
+# ------------------------------------------------------------------ online (SLMP)
+def _conv(words, dtype):
+    raw = struct.pack('<%dH' % len(words), *words)
+    if dtype == 'int16':
+        return list(struct.unpack('<%dh' % len(words), raw))
+    if dtype == 'int32':
+        return list(struct.unpack('<%di' % (len(words) // 2), raw))
+    if dtype == 'float':
+        return [round(x, 6) for x in struct.unpack('<%df' % (len(words) // 2), raw)]
+    if dtype == 'string':
+        return raw.split(b'\0')[0].decode('ascii', 'replace')
+    return words
+
+
+@mcp.tool()
+def plc_info(host: str, port: int = 5000) -> str:
+    """Connect by SLMP (3E binary, TCP) and read the CPU model."""
+    m, code = Slmp(host, port).cpu_model()
+    return f'{m} (code 0x{code:04X})'
+
+
+@mcp.tool()
+def plc_read(host: str, device: str, count: int = 1, dtype: str = 'uint16', port: int = 5000) -> str:
+    """Read devices online. Bit devices (X Y M B SM TS ...) return 0/1; words: dtype uint16|int16|int32|float|string
+    (count = number of values; 32-bit types read 2 words each)."""
+    s = Slmp(host, port)
+    if is_bit(device):
+        return str(s.read_bits(device, count))
+    n = count * (2 if dtype in ('int32', 'float') else 1)
+    return str(_conv(s.read_words(device, n), dtype))
+
+
+@mcp.tool()
+def plc_write(host: str, device: str, values: list[float], dtype: str = 'int16', port: int = 5000) -> str:
+    """Write devices online (needs env GX3MCP_ALLOW_PLC_WRITE=1). Bits 0/1; words int16|uint16|int32|float."""
+    if not ALLOW_PLC_WRITE:
+        return 'refused: set GX3MCP_ALLOW_PLC_WRITE=1 in the MCP server environment to allow writes to a live PLC'
+    s = Slmp(host, port)
+    if is_bit(device):
+        s.write_bits(device, [int(v) for v in values])
+    elif dtype in ('int32', 'float'):
+        raw = b''.join(struct.pack('<i' if dtype == 'int32' else '<f', int(v) if dtype == 'int32' else v) for v in values)
+        s.write_words(device, list(struct.unpack('<%dH' % (len(raw) // 2), raw)))
+    else:
+        s.write_words(device, [int(v) for v in values])
+    return 'written'
+
+
+@mcp.tool()
+def plc_run_stop(host: str, action: str, port: int = 5000) -> str:
+    """Remote RUN or STOP (needs GX3MCP_ALLOW_PLC_WRITE=1). action: run | stop."""
+    if not ALLOW_PLC_WRITE:
+        return 'refused: set GX3MCP_ALLOW_PLC_WRITE=1 to allow remote RUN/STOP'
+    s = Slmp(host, port)
+    (s.run if action == 'run' else s.stop)()
+    return f'remote {action} sent'
+
+
+def main():
+    mcp.run()
+
+
+if __name__ == '__main__':
+    main()

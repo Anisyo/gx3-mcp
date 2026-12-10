@@ -1,0 +1,16 @@
+[project]
+name = "gx3-mcp"
+version = "0.1.0"
+description = "MCP server for Mitsubishi GX Works3 projects (.gx3): ladder/ST/comments/labels/parameters + SLMP online, no GUI automation"
+requires-python = ">=3.11"
+dependencies = ["mcp>=2"]
+
+[project.scripts]
+gx3-mcp = "gx3mcp.server:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["gx3mcp"]
