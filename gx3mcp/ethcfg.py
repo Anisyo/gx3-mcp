@@ -391,7 +391,14 @@ def _build_row(cur, values, rows):
     row[lw] = _str_enc(v.get('local_word') if wp else '')
     row[rb] = _str_enc(v.get('remote_bit') if bp else '')
     row[rw] = _str_enc(v.get('remote_word') if wp else '')
-    row[0x33] = _pu(int(v.get('timeout_ms') or 1000), 4)
+    # GX Check: "set the value after Communication Time-out Period for the execution interval" -> timeout >= interval
+    iv = _u(row[0x13])
+    to = int(v.get('timeout_ms') or 1000)
+    if fixed and to < iv:
+        if values.get('timeout_ms') not in (None, ''):
+            raise ValueError(f'timeout_ms {to} must be >= interval_ms {iv} (GX Works3 rule)')
+        to = iv
+    row[0x33] = _pu(to, 4)
     row[0x34] = _pu(int(v['retries'] if v.get('retries') is not None else 3), 4)
     row[0x35] = _pu(int(v.get('monitor_s') or (30 if fixed else 0)), 4) if fixed else _pu(0, 4)
     row[0x36] = _str_enc(v.get('comment') or '')
@@ -446,4 +453,9 @@ def scpu_write(root, action, section=None, no=None, values=None):
         if e[0] == 0x1:
             e[1] = _pu(len(rows), len(e[1]) or 4)
     _write(f, data, r, t)
-    return os.path.basename(f), f'{len(rows)} setting(s)'
+    # "To Use or Not to Use Simple CPU Communication": on while any row exists (GX ignores the table otherwise)
+    try:
+        params.set_value(root, 'NID_ENET_SimpleCPUCommAvailability', '1' if rows else '0', os.path.basename(f))
+    except ValueError:
+        pass
+    return os.path.basename(f), f'{len(rows)} setting(s), Simple CPU Communication {"enabled" if rows else "disabled"}'
