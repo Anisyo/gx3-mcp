@@ -82,6 +82,12 @@ Online writes and RUN/STOP are refused unless the server runs with `GX3MCP_ALLOW
 - External Device Configuration: after an edit, the drawn layout is reset and GX Works3 redraws
   it from the connection table (icons are re-placed automatically).
 
+- Modules: place base, power supply, CPU and modules in GX Works3's **Module Configuration** diagram
+  (then Edit > Parameter > Fix) once; projects whose modules were added only through Module Information
+  cannot open the diagram (GX Works3 behaviour). Everything else can then be done with the MCP.
+- RJ71EN71 has one parameter file per port: Port 1 is the file whose default IP is 192.168.3.40,
+  Port 2 the one with 192.168.4.40 (`params_get path 'OwnNode_IpAddress$'`).
+
 ## Tests
 
 `roundtrip_test.py <extracted project dir>` and `roundtrip_ld.py <extracted project dir>` run the
