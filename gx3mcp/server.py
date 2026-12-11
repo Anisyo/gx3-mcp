@@ -29,9 +29,17 @@ def P(path):
 
 
 def _rungs(text):
-    """IL text -> list of rungs. Rungs are separated by blank lines; '//' starts a comment."""
+    """IL text -> list of rungs. Rungs are separated by blank lines.
+    A line starting with '//' is a statement (rung comment) rung of its own; '//' after an instruction is
+    a plain comment and is dropped."""
     out, cur = [], []
     for line in text.replace('\r', '').split('\n'):
+        if line.strip().startswith('//'):
+            if cur:
+                out.append(cur)
+                cur = []
+            out.append([line.strip()])
+            continue
         line = re.sub(r'\s*//.*$', '', line).strip()
         if not line:
             if cur:
@@ -105,6 +113,11 @@ def ladder_write(path: str, pou: str, il: str, mode: str = 'append', at: int = -
     any GX Works3 instruction by name (MOV, DMOVP, BMOV, +, E*, $MOV, BKCMP=, CALL, FOR/NEXT, CJ P10 ...),
     devices (X10 Y20 M0 D100 W1.A K4M0 D0Z1 R0 ZR0), constants (K H E "text"),
     labels incl. struct members and arrays (st.a[3]) that already exist in the project.
+    FB call box (one rung): FBCALL <instance> pin:=value ... pin=>device, e.g.
+      FBCALL meter1 xEn:=X0 iAddr:=K1 rValue=>D100 xDone=>M0
+      BOOL pins are wired through ladder (xEn:=X0 becomes contact X0 -> pin); a network can be given as
+      pin:={LD X1; AND X2} or pin=>{LD meter1.xDone; OUT M0}. The instance must be a label of the FB type and the
+      project must have been rebuilt once since the instance was declared (labels get memory on Rebuild).
     mode: append (before END) | replace (whole POU) | insert (before rung `at`) | overwrite (rungs at..at+count-1)."""
     p = P(path)
     rungs = _rungs(il)
@@ -264,7 +277,9 @@ def gx3_add_objects(path: str, spec: dict, save_as: str = '') -> str:
             fbs:[{name, language:'ST'|'LD', file:'FBFILE', inputs/outputs/inouts/locals:[{name,type,comment}], body}],
             programs:[{name, language:'ST'|'LD', file:<program file, default name>, execution:'scan'|'fixed'|..., locals, body}],
             labels:[{name, type, comment, address:'D100'}]}
-    body: ST text, or for LD the IL as in ladder_write (one instruction per line, e.g. 'LD i_En', 'OUT tOn K5', 'LD tOn.S').
+    body: ST text, or for LD the IL as in ladder_write (one instruction per line, rungs separated by a blank line,
+      e.g. 'LD i_En', 'OUT tOn K5', 'LD tOn.S'). A ladder program body may call FBs: 'FBCALL inst pin:=X0 out=>D0'
+      (declare inst in locals). Bodies are checked after import: empty_bodies lists any that did not arrive.
     SFC program: language 'SFC', chart: list alternating steps and transitions:
       {'step':'S1','action': IL}, {'when': IL condition e.g. 'LD X100'},
       {'select': [branch, ...]} after a step (each branch starts with 'when'; a branch without jump/end continues

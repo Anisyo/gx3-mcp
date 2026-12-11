@@ -87,7 +87,7 @@ def run(job):
             if k == 'import':
                 n, rc = c_long(), c_long()
                 pr.call(IMPORT_XML, [POINTER(CallID), c_void_p, c_long, c_long, c_void_p, POINTER(c_long), POINTER(c_long)],
-                        byref(pr.cid), bstr(op['xml']), int(op.get('flags', -1)), int(op.get('mode', 1)), bstr(''),
+                        byref(pr.cid), bstr(op['xml']), int(op.get('flags', 1)), int(op.get('mode', 1)), bstr(op.get('log', '')),
                         byref(n), byref(rc))
                 st.update(rc=rc_hex(rc), import_errors=n.value)
             elif k == 'export':
@@ -99,7 +99,7 @@ def run(job):
                 e, w, cw, rc = c_ulong(), c_ulong(), c_ulong(), c_long()
                 # label assignment 2 (reassign all) checks every program, SFC included; 1 skips the check when
                 # the project holds SFC (rc 0x1AA6, error count 0 even with errors)
-                for la in (2, 1):
+                for la in ([int(op['la'])] if 'la' in op else (2, 1)):
                     e, w, cw, rc = c_ulong(), c_ulong(), c_ulong(), c_long()
                     pr.call(REBUILD, [POINTER(CallID), c_long, c_long, POINTER(c_ulong), POINTER(c_ulong), POINTER(c_ulong),
                                       POINTER(c_long)], byref(pr.cid), la, 0, byref(e), byref(w), byref(cw), byref(rc))

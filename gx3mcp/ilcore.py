@@ -271,6 +271,8 @@ def mil_out(em, op, args):
 def to_mil(il, labels=None, local_tables=()):
     em = Emitter()
     em.labels, em.local_tables = labels, local_tables
+    if il[0].split(None, 1)[0].upper() == 'FBCALL':
+        raise NoMil('FB call')      # GX Works3 builds the MIL of an FB box on Rebuild All
     if il[0].startswith('//'):
         txt = ' ' + il[0][2:].strip()
         em.toks = [txt, 'i']
@@ -395,16 +397,82 @@ def to_ld(il, labels=None, local_tables=()):
         return em.finish('st{st=c{t=#:st=i}:dim=0x1}'), 1, 1
     if il == ['END']:
         return 'V1:0:end{type=end:dim=1x1}', 5, 1
-    cells, vs, w, h = layout(il)
     em = Emitter()
     em.labels, em.local_tables = labels, local_tables
-    order = sorted(cells, key=lambda p: (0 if cells[p][0] != 'cl' else 1, p[1], p[0]))
+    if il[0].split(None, 1)[0].upper() == 'FBCALL':
+        if len(il) != 1:
+            raise ValueError('FBCALL must be a rung of its own')
+        body, h = fbcall(em, il[0], labels, local_tables)
+        return em.finish(body), 4, h
+    fg, h = _fg(em, il)
+    return em.finish('cb{%s}' % fg), 0, h
+
+
+def _fg(em, il, coils_first=False):
+    cells, vs, w, h = layout(il)
+    order = sorted(cells, key=lambda p: ((0 if cells[p][0] != 'cl' else 1) ^ coils_first, p[1], p[0]))
     es = [ld_elem(em, cells[p][0], cells[p][1], p[0], p[1]) for p in order]
-    body = 'cb{fg=fg{dim=%dx%d:es=[%s]' % (w, h, ':'.join(es))
+    body = 'fg=fg{dim=%dx%d:es=[%s]' % (w, h, ':'.join(es))
     if vs:
         body += ':vs=[' + ':'.join('v{pos=%d,%d}' % v for v in sorted(vs, key=lambda v: (v[0], v[1]))) + ']'
-    body += '}}'
-    return em.finish(body), 0, h
+    return body + '}', h
+
+
+PIN_VT = {'DINT': 'A32s', 'DWORD': 'A32', 'REAL': 'Ar32', 'BOOL': 'Abl', 'INT': 'A16s', 'WORD': 'A16'}
+
+
+def fbcall(em, line, labels, local_tables=()):
+    """'FBCALL inst pin:=x pin=>y pin=>{LD inst.pin; OUT M0}' -> ladder FB box (blocktype 4)"""
+    toks = re.findall(r'\S+?(?::=|=>)\{[^}]*\}|\S+', line)
+    if len(toks) < 2:
+        raise ValueError('FBCALL <instance> pin:=value ... pin=>device')
+    if labels is None:
+        raise ValueError('FBCALL needs the project labels')
+    inst = toks[1]
+    lid = labels._find(inst, list(local_tables) + labels.tables('global'))
+    if lid is None:
+        raise ValueError(f'FB instance {inst!r} not found (declare it as a label of the FB type first)')
+    _, tab, row = lid.split('/')
+    deft = labels.rel.get((tab, int(row)))
+    if deft is None:
+        raise ValueError(f'{inst!r} is not an FB instance')
+    rn = getattr(labels, 'rowno', {})
+    pins = sorted(((rid, r) for (t, rid), r in labels.rows.items() if t == deft), key=lambda x: (rn.get((deft, x[0]), x[0]), x[0]))
+    ins = [(rid, r) for rid, r in pins if r['cls'] in ('VAR_INPUT', 'VAR_IN_OUT') and r['name'] != 'EN']
+    outs = [(rid, r) for rid, r in pins if r['cls'] == 'VAR_OUTPUT' and r['name'] != 'ENO']
+    given_in, given_out = {}, {}
+    for t in toks[2:]:
+        m = re.fullmatch(r'(\w+):=(.+)', t) or re.fullmatch(r'(\w+)=>(.+)', t)
+        if not m:
+            raise ValueError(f'FBCALL argument {t!r}: use pin:=value or pin=>device')
+        (given_in if ':=' in t[:len(m.group(1)) + 2] else given_out)[m.group(1)] = m.group(2)
+    for d, lst, what in ((given_in, ins, 'input'), (given_out, outs, 'output')):
+        bad = [k for k in d if k not in {r['name'] for _, r in lst}]
+        if bad:
+            raise ValueError(f'{inst}: no {what} {bad}; {what}s: {[r["name"] for _, r in lst]}')
+
+    def pin(rid, r, val, out):
+        pid = 'l{id=%s}' % em.t(f'_lid/{deft}/{rid}')
+        if val is None:
+            return 'vag{l=%s}' % pid
+        if r['type'] == 'BOOL' and not val.startswith('{'):
+            # GX Works3 wires a BOOL pin through ladder: contact -> input pin, output pin -> coil
+            val = '{LD %s; OUT %s}' % (f'{inst}.{r["name"]}', val) if out else '{LD %s}' % val
+        if val.startswith('{'):
+            # a ladder network on the pin: input = contacts driving the pin, output = network fed by the pin
+            il = [x.strip() for x in val[1:-1].split(';') if x.strip()]
+            if not out:
+                il.append(f'OUT {inst}.{r["name"]}')
+            fg, _ = _fg(em, il, coils_first=not out)
+            fg = re.sub(r'dim=(\d+)x', lambda m: 'dim=%dx' % (int(m.group(1)) + 4), fg, count=1)   # as GX Works3 sizes it
+            return 'cbag{l=%s:%s}' % (pid, fg)
+        return 'vag{l=%s:v=%s}' % (pid, dev(em, val, PIN_VT.get(r['type'], 'A16')))
+
+    dn, inn, bd = em.t(labels.by_id[lid]['type']), em.t(lid), em.t('1')
+    ig = [pin(rid, r, given_in.get(r['name']), False) for rid, r in ins]
+    og = [pin(rid, r, given_out.get(r['name']), True) for rid, r in outs]
+    h = max(len(ins), len(outs)) + 1
+    return 'fbcs{fb=fb{dn=%s:in=%s:bd=%s}:dim=13x%d:ig=[%s]:og=[%s]}' % (dn, inn, bd, h, ':'.join(ig), ':'.join(og)), h
 
 
 def new_id():

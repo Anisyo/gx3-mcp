@@ -360,11 +360,14 @@ def _fbd(p):
                     c = _conn(lid, bx, py, bx - 2, py); lid += 1; order += 1
             iv.append(f'<variable formalParameter={quoteattr(pin)}><connectionPointIn><relPosition x="0" y="{6 + 4 * i}" />{c}'
                       '</connectionPointIn></variable>')
-        ov = ''.join(f'<variable formalParameter={quoteattr(pin)}><connectionPointOut><relPosition x="13" y="{6 + 4 * j}" />'
-                     '</connectionPointOut></variable>' for j, pin in enumerate(inf['outs']))
+        # a function's return value is the output named after the function, hidden (as GX Works3 stores it);
+        # wires from it use that name too, otherwise GX Works3 drops the whole body on import
+        rv = lambda pin: pin or b['type']
+        ov = ''.join(f'<variable formalParameter={quoteattr(rv(pin))}{"" if pin else " hidden=\"true\""}><connectionPointOut>'
+                     f'<relPosition x="13" y="{6 + 4 * j}" /></connectionPointOut></variable>' for j, pin in enumerate(inf['outs']))
         border = order; order += 1
         pinfo = ''.join(f'<parameterInformation formalParameter={quoteattr(pin)} localId="{5000 + bid * 40 + k}" executionOrder="{border}" />'
-                        for k, pin in enumerate(g['ins'] + inf['outs']))
+                        for k, pin in enumerate(g['ins'] + [rv(x) for x in inf['outs']]))
         inst = ''
         if inf['kind'] == 'fb':
             iname = b.get('instance') or (b.get('id') or f'b{n + 1}')
@@ -379,7 +382,7 @@ def _fbd(p):
             j = inf['outs'].index(pin)
             py = by + 6 + 4 * j
             out.append(f'<outVariable localId="{lid}" height="4" width="13" executionOrderId="{order}"><position x="{bx + 17}" y="{py - 2}" />'
-                       f'<connectionPointIn><relPosition x="0" y="2" />{_conn(bid, bx + 17, py, bx + 13, py, pin)}'
+                       f'<connectionPointIn><relPosition x="0" y="2" />{_conn(bid, bx + 17, py, bx + 13, py, rv(pin))}'
                        f'</connectionPointIn><expression>{escape(str(expr))}</expression></outVariable>'); lid += 1; order += 1
     return f'<body WorksheetName="ProgramBody"><LD>{"".join(out)}</LD></body>'
 
@@ -496,7 +499,10 @@ def export_names(xml_path):
     return dict(pous=re.findall(r'<pou name="([^"]+)" pouType="(\w+)"', d),
                 structs=re.findall(r'<dataType name="([^"]+)"', d),
                 files=re.findall(r'<resource name="([^"]+)"', d) + re.findall(r'<folder name="([^"]+)"', d),
-                labels=re.findall(r'<globalVars name="[^"]*">(.*?)</globalVars>', d, re.S))
+                labels=re.findall(r'<globalVars name="[^"]*">(.*?)</globalVars>', d, re.S),
+                content={m.group(1): len(re.findall(r'<instruction |<block |<inVariable |<step ', m.group(2)))
+                         + sum(len(t.strip()) for t in re.findall(r'<xhtml[^>]*>(.*?)</xhtml>', m.group(2), re.S))
+                         for m in re.finditer(r'<pou name="([^"]+)"(.*?)</pou>', d, re.S)})
 
 
 def _ensure_step_relay(project, workdir):
@@ -516,28 +522,125 @@ def _ensure_step_relay(project, workdir):
         pr.close()
 
 
+def _empty_bodies(path, names):
+    import sqlite3
+    from .project import Project
+    out = []
+    try:
+        pj = Project(path)
+    except Exception:
+        return []
+    try:
+        pous = {x['name']: x for x in pj.pous()}
+        for n in names:
+            x = pous.get(n)
+            if not x:
+                continue
+            if x['lang'] == 'Ladder':
+                ok = any(r['il'] and r['il'] != ['END'] for r in pj.ld_rungs(n))
+            else:
+                c = sqlite3.connect(pj.f(x['db']))
+                tabs = [r[0] for r in c.execute("select name from sqlite_master where type='table'")]
+                t = 'worksheet' if 'worksheet' in tabs else ('StBlocks' if 'StBlocks' in tabs else None)
+                d = ''.join((v.decode('utf-16le', 'ignore') if isinstance(v, bytes) else str(v))
+                            for (v,) in c.execute(f'select data from "{t}"')) if t else 'x'
+                c.close()
+                ok = bool(re.search(r'<block |<inVariable |<step |<contact |<coil ', d)) if t == 'worksheet' else bool(d.strip())
+            if not ok:
+                out.append(n)
+    finally:
+        pj.close()
+    return out
+
+
 def add(project, spec, save_as=''):
     """Import spec into project (in place, or into save_as), rebuild, verify by export."""
     project = os.path.abspath(project)
     target = os.path.abspath(save_as) if save_as else project
     with tempfile.TemporaryDirectory(prefix='gx3oif_') as d:
-        xml = os.path.join(d, 'import.xml')
-        open(xml, 'w', encoding='utf-8').write(build_xml(spec))
+        # GX Works3 imports FBD bodies only with import flags -1, and LD/SFC/FB bodies only with flags 1:
+        # FBD programs go in a second import in the same session
+        is_fbd = lambda q: (q.get('language') or '').upper() == 'FBD'
+        is_ld = lambda q: (q.get('language') or 'LD').upper() in ('LD', 'LADDER') and (q.get('body') or '').strip()
+        prgs = spec.get('programs') or []
+        fbd = [q for q in prgs if is_fbd(q)]
+        # GX Works3 leaves a ladder PROGRAM body empty on import (FB bodies and SFC actions do arrive), so
+        # each ladder program is imported on its own and saved: the body file that appears is that program's,
+        # and its rungs are then written with the project editor (no compile needed to find it)
+        ld = [q for q in prgs if is_ld(q)]
+        main = dict(spec, programs=[q for q in prgs if not is_fbd(q) and not is_ld(q)])
+        ops = []
+        if any(main.get(k) for k in ('structs', 'fbs', 'programs', 'labels')):
+            xml = os.path.join(d, 'import.xml')
+            open(xml, 'w', encoding='utf-8').write(build_xml(main))
+            ops.append({'op': 'import', 'xml': xml, 'flags': 1})
+        if fbd:    # FBD bodies arrive only with import flags -1
+            xml = os.path.join(d, 'import_fbd.xml')
+            open(xml, 'w', encoding='utf-8').write(build_xml({'programs': fbd}))
+            ops.append({'op': 'import', 'xml': xml, 'flags': -1})
+        stages = []
+        if ld:
+            stages.append(os.path.join(d, 'stage0.gx3'))
+            ops.append({'op': 'save_as', 'path': stages[-1]})
+            for k, q in enumerate(ld):
+                xml = os.path.join(d, f'import_ld{k}.xml')
+                open(xml, 'w', encoding='utf-8').write(build_xml({'programs': [q]}))
+                stages.append(os.path.join(d, f'stage{k + 1}.gx3'))
+                ops += [{'op': 'import', 'xml': xml, 'flags': 1}, {'op': 'save_as', 'path': stages[-1]}]
+        final = os.path.join(d, 'final.gx3')
+        ops.append({'op': 'save_as', 'path': final})
         chk = os.path.join(d, 'check.xml')
         if not save_as:
             bak = project[:-4] + '.bak.gx3' if project.lower().endswith('.gx3') else project + '.bak'
             shutil.copy2(project, bak)
         note = ''
         src = project
-        if any((p.get('language') or '').upper() == 'SFC' for p in spec.get('programs') or []):
+        if any((q.get('language') or '').upper() == 'SFC' for q in prgs):
             src, note = _ensure_step_relay(project, d)
-        # import and save first; Rebuild in the same session as the import reports false errors for SFC,
-        # so the saved project is reopened (as GX Works3 does) before Rebuild All
-        res = run_job(src, [{'op': 'import', 'xml': xml},
-                            {'op': 'save_as', 'path': target} if (save_as or src != project) else {'op': 'save'}])
-        if res.get('ok', True) or all(st.get('op') != 'save_as' or st.get('rc') == '0x0' for st in res.get('steps', [])):
+        res = run_job(src, ops)
+        if os.path.exists(final):
+            if ld:
+                from .project import Project
+                from .server import _rungs
+                seen = []
+                for f in stages:
+                    pj = Project(f)
+                    seen.append({h for h, (lang, _) in pj.bodies().items() if lang == 'Ladder'})
+                    pj.close()
+                bodies = {}
+                for k, q in enumerate(ld):
+                    new = seen[k + 1] - seen[k]
+                    if len(new) == 1:
+                        bodies[q['name']] = '?' + new.pop()
+                    else:
+                        res.setdefault('steps', []).append({'op': 'ladder_write', 'pou': q['name'],
+                                                            'error': f'{len(new)} new bodies'})
+
+                def write(path, with_calls):
+                    pj = Project(path)
+                    try:
+                        for q in ld:
+                            if q['name'] not in bodies:
+                                continue
+                            rungs = _rungs(q['body'])
+                            loc = [v['name'] for v in (q.get('locals') or []) + q.get('_locals', [])]
+                            n, _ = pj.ld_write(bodies[q['name']], rungs, 'replace', local_names=loc or None)
+                            res['steps'].append({'op': 'ladder_write', 'pou': q['name'], 'rungs': n})
+                        pj.save()
+                    finally:
+                        pj.close()
+
+                # rungs written into a program that refer to its local labels / FB instances compile only after
+                # those labels have been assigned memory by one Rebuild: rebuild once with the bodies still
+                # empty when a program has locals, then write the bodies
+                if any((q.get('locals') or q.get('_locals')) and q['name'] in bodies for q in ld):
+                    pre = run_job(final, [{'op': 'rebuild'}, {'op': 'save'}])
+                    res['steps'] += [dict(st, op='pre_' + st['op']) for st in pre.get('steps', [])]
+                write(final, True)
+            shutil.copy2(final, target)
+            # Rebuild in a fresh session: in the import session OpenIF reports false errors for SFC
             res2 = run_job(target, [{'op': 'rebuild'}, {'op': 'save'}, {'op': 'export', 'xml': chk}])
-            res = dict(ok=res2.get('ok'), steps=res.get('steps', []) + res2.get('steps', []))
+            res = dict(ok=res.get('ok', True) and res2.get('ok'), steps=res.get('steps', []) + res2.get('steps', []))
         if note:
             res['note'] = note
         names = export_names(chk) if os.path.exists(chk) else {}
@@ -547,7 +650,10 @@ def add(project, spec, save_as=''):
     lab = ''.join(names.get('labels', []))
     missing = ([s for s in want[0] if s not in names.get('structs', [])] + [n for n in want[1] + want[2] if n not in have_pou]
                + [l for l in want[3] if f'name="{l}"' not in lab])
-    res.update(target=target, missing=missing)
-    if missing:
+    # an empty body compiles with 0 errors, so check in the saved project that every program body arrived
+    empty = _empty_bodies(target, [q['name'] for q in spec.get('programs') or []
+                                   if q.get('body') or q.get('chart') or q.get('steps') or q.get('blocks')])
+    res.update(target=target, missing=missing, empty_bodies=empty)
+    if missing or empty:
         res['ok'] = False
     return res

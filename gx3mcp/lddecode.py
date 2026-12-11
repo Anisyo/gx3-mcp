@@ -5,6 +5,7 @@ The grid is turned into a graph: node = (column boundary x, row). A contact at (
 left rail. Expressions are rebuilt by series/parallel reduction with dominators, output forks become
 MPS/MRD/MPP exactly like GX Works3's own conversion.
 """
+import re
 from .mil2il import decode, P
 from .ildecode import operand, Unsupported
 
@@ -81,9 +82,39 @@ def ld_to_il(data, labels=None):
         return ['// ' + toks[0].strip()] if toks else ['//']
     if kind == 'end':
         return ['END']
+    if kind == 'fbcs':
+        return [fbcall_text(t, labels)]
     if kind != 'cb':
         raise Unsupported(f'block {kind}')
-    fg = t['fg']
+    return fg_to_il(t['fg'], labels)
+
+
+def fbcall_text(t, labels):
+    """ladder FB box -> 'FBCALL inst pin:=x ... pin=>y' (an output feeding a ladder network: pin=>{IL; IL})"""
+    from .ildecode import operand as opnd
+    nm = (lambda i: labels.name(i)) if labels else (lambda i: i)
+    parts = ['FBCALL', nm(t['fb']['in'])]
+    for g in t.get('ig') or []:
+        pin = nm(g['l']['id']).split('.')[-1]
+        if g['_'] == 'cbag':       # input driven by a contact network: its coil is OUT inst.pin
+            il = [x for x in fg_to_il(g['fg'], labels) if not (x.startswith('OUT ') and x.endswith('.' + pin))]
+            one = len(il) == 1 and re.fullmatch(r'LD (\S+)', il[0])
+            parts.append(f"{pin}:={one.group(1)}" if one else f"{pin}:={{{'; '.join(il)}}}")
+        elif 'v' in g:
+            parts.append(f"{pin}:={opnd(g['v'], labels)}")
+    for g in t.get('og') or []:
+        pin = nm(g['l']['id']).split('.')[-1]
+        if g['_'] == 'cbag':
+            il = fg_to_il(g['fg'], labels)
+            inst = nm(t['fb']['in'])
+            one = len(il) == 2 and il[0] == f'LD {inst}.{pin}' and re.fullmatch(r'OUT (\S+)', il[1])
+            parts.append(f"{pin}=>{one.group(1)}" if one else f"{pin}=>{{{'; '.join(il)}}}")
+        elif 'v' in g:
+            parts.append(f"{pin}=>{opnd(g['v'], labels)}")
+    return ' '.join(parts)
+
+
+def fg_to_il(fg, labels):
     uf = UF()
     edges, outs = [], []
     maxr = 0

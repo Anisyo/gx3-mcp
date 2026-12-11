@@ -78,6 +78,11 @@ Online writes and RUN/STOP are refused unless the server runs with `GX3MCP_ALLOW
 - Compiling and downloading stay in GX Works3.
 - Rungs with instructions whose MIL form is unknown (`$MOV`, `BKCMP`, `S.xxx` …) are written as LD only;
   that POU's MIL is cleared and GX Works3 regenerates it on Rebuild All.
+- Ladder FB calls: `FBCALL <instance> pin:=value ... pin=>device` reads and writes the FB box (byte-identical to
+  GX Works3's own encoding on a real project). BOOL pins are wired through contacts/coils automatically.
+- `gx3_add_objects` imports LD/SFC/FB bodies with import flags 1 and FBD with -1 (each language only arrives with its
+  own flag), writes ladder program bodies with the project editor, and reports `empty_bodies`, because an empty
+  body compiles with 0 errors.
 - SFC with selection / simultaneous branches and jumps, and FBD with wired instruction / function / FB blocks are
   created through `gx3_add_objects` (pins checked against GX Works3's own libraries).
 - External Device Configuration: after an edit, the drawn layout is reset and GX Works3 redraws

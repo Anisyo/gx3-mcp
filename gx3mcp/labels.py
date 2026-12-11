@@ -20,6 +20,10 @@ class Labels:
             cols.setdefault((str(lid), rid), {})[col] = (sv, iv)
         self.rel = {(str(a), b): str(r) for a, b, r in
                     c.execute('select LabelID, RowID, RelatedLabelID from RowRelationTbl')}
+        try:   # RowNo = order shown in the label editor (and of the pins on an FB box)
+            self.rowno = {(str(a), b): n for a, b, n in c.execute('select LabelID, RowID, RowNo from RowTbl')}
+        except sqlite3.Error:
+            self.rowno = {}
         self.arr = {}
         for lid, rid, no, cnt, start in c.execute('select LabelID, RowID, ArrayNo, ArrayCount, StartNo from ArrayInfoTbl'):
             self.arr.setdefault((str(lid), rid), []).append((no, start, start + cnt - 1))

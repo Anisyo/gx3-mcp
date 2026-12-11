@@ -127,6 +127,15 @@ class Project:
                 return p
         raise ProjectError(f'POU {name!r} not found. Known: ' + ', '.join(p['name'] for p in self.pous()))
 
+    def table_with(self, names, kind=5121):
+        """label table (program-local by default) whose labels are exactly `names`"""
+        L = self.labels
+        want = set(names)
+        for t in L.tables():
+            if L.kind.get(t) == kind and {r['name'] for (lid, _), r in L.rows.items() if lid == t} == want:
+                return (t,)
+        return ()
+
     def local_tables(self, pou):
         """label tables that the POU body references as base labels (its own locals)"""
         L = self.labels
@@ -140,7 +149,29 @@ class Project:
         for (d,) in c.execute('select data from LadderBlocks'):
             ids.update(re.findall(r'_lid/(\d+)/', d))
         c.close()
-        return tuple(t for t in ids if L.kind.get(t) == 5121)
+        found = tuple(t for t in ids if L.kind.get(t) in (5121, 5126))
+        if found:
+            return found
+        # empty body (e.g. FB just made by gx3_add_objects): an FB's own label table is the table that
+        # instance labels of this FB type point to (RowRelationTbl)
+        for key, r in L.rows.items():
+            t = L.rel.get(key)
+            if r['type'] == p['name'] and t and L.kind.get(t) == 5126:
+                return (t,)
+        # program whose body does not use a local label yet: the one program-local table that no other
+        # ladder body uses
+        if p.get('kind') == 'program':
+            used = set()
+            for q in self.pous():
+                if q is not p and q['lang'] == 'Ladder':
+                    c = sqlite3.connect(self.f(q['db']))
+                    for (d,) in c.execute('select data from LadderBlocks'):
+                        used.update(re.findall(r'_lid/(\d+)/', d))
+                    c.close()
+            free = [t for t in L.tables() if L.kind.get(t) == 5121 and t not in used]
+            if len(free) == 1:
+                return tuple(free)
+        return ()
 
     # ---------------------------------------------------------------- ladder
     def ld_rungs(self, pou):
@@ -161,13 +192,13 @@ class Project:
             out.append(dict(id=rid, pos=pos, blocktype=bt, il=il))
         return out
 
-    def ld_write(self, pou, rungs, mode='append', at=None, count=None):
+    def ld_write(self, pou, rungs, mode='append', at=None, count=None, local_names=None):
         """rungs: list of IL lists. mode: replace (whole POU) | append (before END) | insert (before rung #at)
         | overwrite (rungs at..at+count-1 replaced)"""
         p = self.pou(pou)
         if p['lang'] != 'Ladder':
             raise ProjectError(f"{p['name']} is {p['lang']}, not ladder")
-        loc = self.local_tables(p)
+        loc = self.local_tables(p) or (self.table_with(local_names) if local_names else ())
         enc = []
         mil_ok = True
         for il in rungs:
