@@ -65,16 +65,121 @@ def _vars(tag, vs):
     return f'<{tag}>' + ''.join(_var(v) for v in vs) + f'</{tag}>' if vs else ''
 
 
+_CI = ('<addData><data name="connectionInformation" handleUnknown="preserve"><connectionInformation useAutoConnector="false" '
+       'useUserConnector="false" invisible="false" wasExplicitFeedback="false" /></data></addData>')
+
+
+def _mld(text):
+    lines = [l.strip() for l in (text or '').splitlines() if l.strip() and not l.strip().startswith('#')]
+    ins = ''.join(f'<instruction step="{i}" content={quoteattr(l)} />' for i, l in enumerate(lines))
+    return f'<LD /><addData><data name="{NS}bodyMLD" handleUnknown="implementation"><bodyMLD>{ins}</bodyMLD></data></addData>'
+
+
+def _conn(ref, x1, y1, x2, y2, fp=None):
+    f = f' formalParameter={quoteattr(fp)}' if fp is not None else ''
+    return f'<connection refLocalId="{ref}"{f}><position x="{x1}" y="{y1}" /><position x="{x2}" y="{y2}" />{_CI}</connection>'
+
+
+def _sfc(p):
+    """p['steps'] = [{name (S device, e.g. 'S0'), action: IL (optional), transition: IL condition (without TRAN)}];
+    p['jump'] = step name the last transition jumps back to (default: first step); jump: '' = end step."""
+    steps = p['steps']
+    jump = p.get('jump', steps[0]['name'])
+    out, acts, trs = [], [], []
+    lid, order, y, prev = 1, 1, 7, None
+    ids = {}
+    for k, st in enumerate(steps):
+        sn = st['name']
+        sid = lid; lid += 1; ids[sn] = sid
+        cin = (f'<connectionPointIn>{_conn(prev, 10, y, 10, y - 6, "")}@@{sn}@@</connectionPointIn>' if prev
+               else f'<connectionPointIn>@@{sn}@@</connectionPointIn>')
+        out.append(f'<step localId="{sid}" height="6" width="14" name={quoteattr(sn)}'
+                   + (' initialStep="true"' if k == 0 else '') + f' executionOrderId="{order}"><position x="3" y="{y}" />{cin}'
+                   '<connectionPointOut formalParameter="1" /><connectionPointOutAction formalParameter="2" />'
+                   f'<addData><data name="stepInformation" handleUnknown="preserve"><stepInformation endStep="false" '
+                   f'startStep="{"true" if k == 0 else "false"}" stepProperty="" stepPropertyTarget="" stepDevice={quoteattr(sn)} />'
+                   '</data></addData></step>'); order += 1
+        if st.get('action'):
+            an = f'{p["name"]}_Act_{sn}'
+            acts.append(f'<action name={quoteattr(an)}><body>{_mld(st["action"])}</body></action>')
+            out.append(f'<actionBlock localId="{lid}" width="12" height="4" executionOrderId="{order}"><position x="25" y="{y + 1}" />'
+                       f'<connectionPointIn>{_conn(sid, 25, y + 3, 17, y + 3, "2")}</connectionPointIn><action localId="0">'
+                       f'<relPosition x="0" y="0" /><reference name={quoteattr(an)} /></action></actionBlock>')
+            lid += 1; order += 1
+        tn = f'{p["name"]}_Trn_{sn}'
+        trs.append(f'<transition name={quoteattr(tn)}><body>{_mld((st.get("transition") or "LD SM400") + chr(10) + "TRAN")}</body></transition>')
+        ty = y + 12
+        out.append(f'<transition localId="{lid}" height="6" width="12" executionOrderId="{order}"><position x="7" y="{ty}" />'
+                   f'<connectionPointIn>{_conn(sid, 10, ty, 10, y + 6, "1")}</connectionPointIn><condition><reference name={quoteattr(tn)} />'
+                   f'</condition><addData><data name="transitionInformation" handleUnknown="preserve"><transitionInformation '
+                   f'transitionDevice="TR{k}" /></data></addData></transition>')
+        prev = lid; lid += 1; order += 1; y = ty + 12
+    xml = ''.join(out)
+    if jump:
+        if jump not in ids:
+            raise ValueError(f'jump target {jump!r} is not a step')
+        xml = xml.replace(f'@@{jump}@@', _conn(prev, 10, 7, 10, y - 6, ""))
+    else:
+        xml += (f'<step localId="{lid}" height="6" width="14" name="EndStep" executionOrderId="{order}"><position x="3" y="{y}" />'
+                f'<connectionPointIn>{_conn(prev, 10, y, 10, y - 6, "")}</connectionPointIn><connectionPointOut formalParameter="1" />'
+                '<connectionPointOutAction formalParameter="2" /><addData><data name="stepInformation" handleUnknown="preserve">'
+                '<stepInformation endStep="true" startStep="false" stepProperty="" stepPropertyTarget="" stepDevice="" /></data>'
+                '</addData></step>')
+    xml = re.sub(r'@@[^@]+@@', '', xml).replace('<connectionPointIn></connectionPointIn>', '')
+    return (f'<actions>{"".join(acts)}</actions><transitions>{"".join(trs)}</transitions>'
+            f'<body><SFC>{xml}</SFC></body>')
+
+
+def _fbd(p):
+    """p['blocks'] = [{type: 'MOV', in: {'EN': 'SM400', 's': 'D0'}, out: {'d': 'D1'}}] - each block in its own row;
+    inputs/outputs are devices, labels or constants. Pins left out stay unconnected."""
+    out, lid, order, y = [], 1, 1, 4
+    for b in p['blocks']:
+        ins, outs = list((b.get('in') or {}).items()), list((b.get('out') or {}).items())
+        if 'EN' not in dict(ins):
+            ins.insert(0, ('EN', 'SM400'))
+        in_pins = [n for n, _ in ins]
+        out_pins = ['ENO'] + [n for n, _ in outs if n != 'ENO']
+        h = 6 + 4 * max(len(in_pins), len(out_pins))
+        bid = lid; lid += 1
+        var_ids = {}
+        for i, (pin, expr) in enumerate(ins):
+            var_ids[pin] = lid
+            out.append(f'<inVariable localId="{lid}" height="4" width="13" executionOrderId="{order}"><position x="6" y="{y + 4 + 4 * i}" />'
+                       f'<expression>{escape(str(expr))}</expression></inVariable>'); lid += 1; order += 1
+        iv = ''.join(f'<variable formalParameter={quoteattr(pin)}><connectionPointIn><relPosition x="0" y="{6 + 4 * i}" />'
+                     f'{_conn(var_ids[pin], 21, y + 6 + 4 * i, 19, y + 6 + 4 * i)}</connectionPointIn></variable>'
+                     for i, pin in enumerate(in_pins))
+        ov = ''.join(f'<variable formalParameter={quoteattr(pin)}><connectionPointOut><relPosition x="13" y="{6 + 4 * j}" />'
+                     '</connectionPointOut></variable>' for j, pin in enumerate(out_pins))
+        border = order; order += 1
+        pinfo = ''.join(f'<parameterInformation formalParameter={quoteattr(pin)} localId="{1000 + bid * 20 + k}" executionOrder="{border}" />'
+                        for k, pin in enumerate(in_pins + out_pins))
+        out.append(f'<block localId="{bid}" width="13" height="{h}" typeName={quoteattr(b["type"])} executionOrderId="{border}">'
+                   f'<position x="21" y="{y}" /><inputVariables>{iv}</inputVariables><inOutVariables /><outputVariables>{ov}</outputVariables>'
+                   '<addData><data name="blockInformation" handleUnknown="preserve"><blockInformation canEditLabel="false" extensible="false" />'
+                   f'</data><data name="parameterInformations" handleUnknown="preserve"><parameterInformations>{pinfo}'
+                   '</parameterInformations></data></addData></block>')
+        for pin, expr in outs:
+            j = out_pins.index(pin)
+            out.append(f'<outVariable localId="{lid}" height="4" width="13" executionOrderId="{order}"><position x="38" y="{y + 4 + 4 * j}" />'
+                       f'<connectionPointIn><relPosition x="0" y="2" />{_conn(bid, 38, y + 6 + 4 * j, 34, y + 6 + 4 * j, pin)}'
+                       f'</connectionPointIn><expression>{escape(str(expr))}</expression></outVariable>'); lid += 1; order += 1
+        y += h + 4
+    return f'<body WorksheetName="ProgramBody"><LD>{"".join(out)}</LD></body>'
+
+
 def _body(p):
     lang = (p.get('language') or 'ST').upper()
     if lang == 'ST':
         return f'<body><ST><xhtml xmlns="http://www.w3.org/1999/xhtml">{escape(p.get("body", ""))}</xhtml></ST></body>'
     if lang in ('LD', 'LADDER', 'IL'):
-        ins = ''.join(f'<instruction step="0" content={quoteattr(l.strip())} />'
-                      for l in p.get('body', '').splitlines() if l.strip() and not l.strip().startswith('#'))
-        return (f'<body><LD /><addData><data name="{NS}bodyMLD" handleUnknown="implementation">'
-                f'<bodyMLD>{ins}</bodyMLD></data></addData></body>')
-    raise ValueError(f'language {lang!r}: use ST or LD')
+        return f'<body>{_mld(p.get("body", ""))}</body>'
+    if lang == 'SFC':
+        return _sfc(p)
+    if lang in ('FBD', 'FBD/LD'):
+        return _fbd(p)
+    raise ValueError(f'language {lang!r}: use ST, LD, SFC or FBD')
 
 
 def _interface(p):
@@ -97,7 +202,11 @@ def build_xml(spec, plc_type='R04'):
                  f'</addData></pou>')
     res = ''
     for i, p in enumerate(prgs):
-        pous += f'<pou name={quoteattr(p["name"])} pouType="program">{_interface(p)}{_body(p)}</pou>'
+        extra = ''
+        if (p.get('language') or '').upper() == 'SFC':
+            extra = (f'<addData><data name="{NS}pouProperties" handleUnknown="implementation"><pouProperties '
+                     f'title={quoteattr(p.get("title") or p["name"])} sfcBlockNo="{int(p.get("block", 0))}" /></data></addData>')
+        pous += f'<pou name={quoteattr(p["name"])} pouType="program">{_interface(p)}{_body(p)}{extra}</pou>'
         res += (f'<resource name={quoteattr(p.get("file") or p["name"])}><pouInstance name={quoteattr(p["name"])} typeName="">'
                 f'<addData><data name="{NS}pouInstancePosition" handleUnknown="implementation"><pouInstancePosition order="0" /></data>'
                 f'<data name="{NS}pouInstanceExecuteOrder" handleUnknown="implementation"><pouInstanceExecuteOrder order="1" /></data>'
@@ -173,6 +282,23 @@ def export_names(xml_path):
                 labels=re.findall(r'<globalVars name="[^"]*">(.*?)</globalVars>', d, re.S))
 
 
+def _ensure_step_relay(project, workdir):
+    """SFC needs step relay (S) points; new R projects have 0. Returns the project to import into."""
+    from . import params
+    from .project import Project
+    pr = Project(project)
+    try:
+        cur = [r for r in params.listing(pr.dir, '^NID_DevRangeS$')]
+        if not cur or cur[0]['value'] != '0x0800000000000000000000000100000000':
+            return project, ''
+        params.set_value(pr.dir, 'NID_DevRangeS', '0x0800000000000000080000000004000000')
+        tmp = os.path.join(workdir, 'with_S.gx3')
+        pr.save(tmp)
+        return tmp, 'step relay S set to 8K points (was 0)'
+    finally:
+        pr.close()
+
+
 def add(project, spec, save_as=''):
     """Import spec into project (in place, or into save_as), rebuild, verify by export."""
     project = os.path.abspath(project)
@@ -184,9 +310,16 @@ def add(project, spec, save_as=''):
         if not save_as:
             bak = project[:-4] + '.bak.gx3' if project.lower().endswith('.gx3') else project + '.bak'
             shutil.copy2(project, bak)
+        note = ''
+        src = project
+        if any((p.get('language') or '').upper() == 'SFC' for p in spec.get('programs') or []):
+            src, note = _ensure_step_relay(project, d)
         ops = [{'op': 'import', 'xml': xml}, {'op': 'rebuild'},
-               {'op': 'save_as', 'path': target} if save_as else {'op': 'save'}, {'op': 'export', 'xml': chk}]
-        res = run_job(project, ops)
+               {'op': 'save_as', 'path': target} if (save_as or src != project) else {'op': 'save'},
+               {'op': 'export', 'xml': chk}]
+        res = run_job(src, ops)
+        if note:
+            res['note'] = note
         names = export_names(chk) if os.path.exists(chk) else {}
     want = ([s['name'] for s in spec.get('structs') or []], [f['name'] for f in spec.get('fbs') or []],
             [p['name'] for p in spec.get('programs') or []], [l['name'] for l in spec.get('labels') or []])

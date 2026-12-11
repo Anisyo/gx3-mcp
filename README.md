@@ -56,7 +56,7 @@ Close the project in GX Works3 before editing it with the MCP.
 | CPU / module parameters | `params_sections`, `params_get`, `params_set`, `module_params`, `module_param_set` |
 | Ethernet: External Device Configuration | `ext_devices`, `ext_device_edit` (SLMP, Socket, MELSOFT, Broadcast, Predefined protocol, MODBUS/TCP on RJ71EN71) |
 | Ethernet: Simple CPU Communication | `simple_cpu_comm`, `simple_cpu_comm_edit` (Read/Write, on request / fixed interval, MELSEC, MODBUS/TCP, other vendors) |
-| New structs / FBs / programs / global labels | `gx3_add_objects` (through GX Works3's own OpenIF interface, runs GX hidden), `gx3_rebuild`, `gx3_export_xml` |
+| New structs / FBs / programs (LD, ST, SFC, FBD) / global labels | `gx3_add_objects` (through GX Works3's own OpenIF interface, runs GX hidden), `gx3_rebuild`, `gx3_export_xml` |
 | System configuration | `module_config`, `module_config_set` (main base / power supply) |
 | Online (SLMP) | `plc_info`, `plc_read`, `plc_write`, `plc_run_stop` |
 
@@ -78,7 +78,8 @@ Online writes and RUN/STOP are refused unless the server runs with `GX3MCP_ALLOW
 - Compiling and downloading stay in GX Works3.
 - Rungs with instructions whose MIL form is unknown (`$MOV`, `BKCMP`, `S.xxx` …) are written as LD only;
   that POU's MIL is cleared and GX Works3 regenerates it on Rebuild All.
-- ST write is not yet verified on an R project. FBD and SFC are detected but not editable yet.
+- SFC (linear step chains with actions/transitions, jump or end step) and FBD (instruction/FB blocks) are created
+  through `gx3_add_objects`; selection/simultaneous branches in SFC are not generated yet.
 - External Device Configuration: after an edit, the drawn layout is reset and GX Works3 redraws
   it from the connection table (icons are re-placed automatically).
 

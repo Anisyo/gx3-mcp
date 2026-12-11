@@ -102,7 +102,9 @@ def run(job):
                 b, rc2 = c_long(), c_long()
                 pr.call(IS_COMPILED, [POINTER(CallID), POINTER(c_long), POINTER(c_long)], byref(pr.cid), byref(b), byref(rc2))
                 st.update(rc=rc_hex(rc), errors=e.value, warnings=w.value, compiled=bool(b.value))
-                if rc.value or e.value:
+                # 0x1AA6 is returned when the project holds SFC programs; GX Works3's own Rebuild All then shows
+                # Error 0 / Warning 0, so it is not a failure when the error count is 0.
+                if e.value or (rc.value and (rc.value & 0xffffffff) != 0x1AA6):
                     out['ok'] = False
             elif k == 'save':
                 rc = c_long()
