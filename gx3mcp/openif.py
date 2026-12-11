@@ -80,92 +80,307 @@ def _conn(ref, x1, y1, x2, y2, fp=None):
     return f'<connection refLocalId="{ref}"{f}><position x="{x1}" y="{y1}" /><position x="{x2}" y="{y2}" />{_CI}</connection>'
 
 
+_CI_FB = ('<addData><data name="connectionInformation" handleUnknown="preserve"><connectionInformation useAutoConnector="true" '
+          'useUserConnector="true" invisible="false" wasExplicitFeedback="true" /></data></addData>')
+
+
+class _Chart:
+    """SFC chart builder. Chart items (list, alternating step / transition):
+      {'step': 'S1', 'action': IL}            step (S device name) with optional action
+      {'when': IL}                            transition condition (TRAN is appended)
+      {'select': [branch, ...]}               selection branch after a step; each branch starts with {'when'};
+                                              a branch ending without jump/end continues at the step after the block
+      {'parallel': [branch, ...]}             simultaneous branch after a transition; each branch starts and ends
+                                              with a step; a transition must follow the block
+      {'jump': 'S0'}                          jump (after a transition)
+      {'end': True}                           end step (after a transition)"""
+    def __init__(self, pou):
+        self.pou, self.el, self.lid, self.order = pou, {}, 1, 1
+        self.acts, self.trs, self.steps, self.jumps, self.nt = [], [], {}, [], 0
+
+    def _new(self):
+        i = self.lid; self.lid += 1; return i
+
+    def _in(self, eid, src, x, y):
+        if src:
+            ref, fp, sx, sy = src
+            self.el[eid]['conns'].append(_conn(ref, x, y, sx, sy, fp))
+
+    def step(self, name, action, x, y, src, first):
+        i = self._new()
+        self.el[i] = dict(kind='step', conns=[], head=(
+            f'<step localId="{i}" height="6" width="14" name={quoteattr(name)}' + (' initialStep="true"' if first else '')
+            + f' executionOrderId="{self.order}"><position x="{x - 7}" y="{y}" />'),
+            tail=('<connectionPointOut formalParameter="1" /><connectionPointOutAction formalParameter="2" /><addData>'
+                  '<data name="stepInformation" handleUnknown="preserve"><stepInformation endStep="false" '
+                  f'startStep="{"true" if first else "false"}" stepProperty="" stepPropertyTarget="" stepDevice={quoteattr(name)} />'
+                  '</data></addData></step>'))
+        self.order += 1
+        self._in(i, src, x, y)
+        self.steps[name] = (i, x, y)
+        if action:
+            an = f'{self.pou}_Act_{name}'
+            self.acts.append(f'<action name={quoteattr(an)}><body>{_mld(action)}</body></action>')
+            a = self._new()
+            self.el[a] = dict(kind='raw', conns=[], head=(
+                f'<actionBlock localId="{a}" width="12" height="4" executionOrderId="{self.order}"><position x="{x + 15}" y="{y + 1}" />'
+                f'<connectionPointIn>{_conn(i, x + 15, y + 3, x + 7, y + 3, "2")}</connectionPointIn><action localId="0">'
+                f'<relPosition x="0" y="0" /><reference name={quoteattr(an)} /></action></actionBlock>'), tail='')
+            self.order += 1
+        return (i, '1', x, y + 6), y + 12
+
+    def trans(self, cond, x, y, src):
+        i = self._new()
+        tn = f'{self.pou}_Trn{self.nt}'
+        self.trs.append(f'<transition name={quoteattr(tn)}><body>{_mld((cond or "LD SM400") + chr(10) + "TRAN")}</body></transition>')
+        self.el[i] = dict(kind='trans', conns=[], head=(
+            f'<transition localId="{i}" height="6" width="12" executionOrderId="{self.order}"><position x="{x - 3}" y="{y}" />'),
+            tail=(f'<condition><reference name={quoteattr(tn)} /></condition><addData><data name="transitionInformation" '
+                  f'handleUnknown="preserve"><transitionInformation transitionDevice="TR{self.nt}" /></data></addData></transition>'))
+        self.nt += 1; self.order += 1
+        self._in(i, src, x, y)
+        return (i, '', x, y + 6), y + 12
+
+    @staticmethod
+    def width(seq):
+        w = 0
+        for it in seq:
+            for key in ('select', 'parallel'):
+                if key in it:
+                    w = max(w, sum(max(40, _Chart.width(b)) for b in it[key][:-1]) + _Chart.width(it[key][-1]))
+        return w
+
+    def seq(self, items, x, y, src, first=False):
+        """returns (src or None if the sequence ended in jump/end, y)"""
+        k = 0
+        while k < len(items):
+            it = items[k]
+            if 'step' in it:
+                src, y = self.step(it['step'], it.get('action'), x, y, src, first and k == 0)
+            elif 'when' in it:
+                src, y = self.trans(it['when'], x, y, src)
+            elif 'jump' in it:
+                self.jumps.append((it['jump'], src)); return None, y
+            elif it.get('end'):
+                i = self._new()
+                self.el[i] = dict(kind='step', conns=[], head=(
+                    f'<step localId="{i}" height="6" width="14" name="EndStep{i}" executionOrderId="{self.order}">'
+                    f'<position x="{x - 7}" y="{y}" />'), tail=(
+                    '<connectionPointOut formalParameter="1" /><connectionPointOutAction formalParameter="2" /><addData>'
+                    '<data name="stepInformation" handleUnknown="preserve"><stepInformation endStep="true" startStep="false" '
+                    'stepProperty="" stepPropertyTarget="" stepDevice="" /></data></addData></step>'))
+                self.order += 1; self._in(i, src, x, y)
+                return None, y + 12
+            elif 'select' in it or 'parallel' in it:
+                par = 'parallel' in it
+                branches = it['parallel' if par else 'select']
+                xs, cx = [], x
+                for b in branches:
+                    xs.append(cx); cx += max(40, self.width(b))
+                d = self._new()
+                tag = 'simultaneousDivergence' if par else 'selectionDivergence'
+                outs = ''.join(f'<connectionPointOut formalParameter="{n + 1}"><relPosition x="{bx - x}" y="1" /></connectionPointOut>'
+                               for n, bx in enumerate(xs))
+                self.el[d] = dict(kind='div', conns=[], head=(
+                    f'<{tag} localId="{d}" height="1" width="{xs[-1] - x}"><position x="{x}" y="{y}" />'),
+                    tail=f'{outs}</{tag}>', relin=True)
+                self._in(d, src, x, y)
+                ends, ymax = [], y
+                for n, (b, bx) in enumerate(zip(branches, xs)):
+                    e, by = self.seq(b, bx, y + 5, (d, str(n + 1), bx, y + 1))
+                    ends.append(e); ymax = max(ymax, by)
+                y = ymax
+                if par:
+                    c = self._new()
+                    ins = ''.join(f'<connectionPointIn><relPosition x="{bx - x}" y="0" />'
+                                  + (_conn(e[0], bx, y, e[2], e[3], e[1]) if e else '') + '</connectionPointIn>'
+                                  for e, bx in zip(ends, xs))
+                    self.el[c] = dict(kind='raw', conns=[], head=(
+                        f'<simultaneousConvergence localId="{c}" height="1" width="{xs[-1] - x}"><position x="{x}" y="{y}" />{ins}'
+                        f'<connectionPointOut><relPosition x="0" y="1" /></connectionPointOut></simultaneousConvergence>'), tail='')
+                    src, y = (c, '', x, y + 1), y + 5
+                else:
+                    open_ = [e for e in ends if e]
+                    if not open_:
+                        src = None
+                    else:
+                        nxt = items[k + 1] if k + 1 < len(items) else None
+                        if not nxt or 'step' not in nxt:
+                            raise ValueError('a selection branch without jump/end must be followed by a step')
+                        src = open_[0]
+                        for e in open_[1:]:
+                            self.jumps.append((nxt['step'], e))
+            else:
+                raise ValueError(f'unknown SFC item {it}')
+            k += 1
+        return src, y
+
+    def xml(self):
+        for name, src in self.jumps:
+            if name not in self.steps:
+                raise ValueError(f'jump target {name!r} is not a step')
+            sid, sx, sy = self.steps[name]
+            ref, fp, ox, oy = src
+            self.el[sid]['conns'].append(f'<connection refLocalId="{ref}" formalParameter="{fp}"><position x="{sx}" y="{sy}" />'
+                                         f'<position x="{ox}" y="{oy}" />{_CI_FB}</connection>')
+        out = []
+        for i in sorted(self.el):
+            e = self.el[i]
+            cin = ''
+            if e['conns']:
+                rel = '<relPosition x="0" y="0" />' if e.get('relin') else ''
+                cin = f'<connectionPointIn>{rel}{"".join(e["conns"])}</connectionPointIn>'
+            out.append(e['head'] + cin + e['tail'])
+        return (f'<actions>{"".join(self.acts)}</actions><transitions>{"".join(self.trs)}</transitions>'
+                f'<body><SFC>{"".join(out)}</SFC></body>')
+
+
 def _sfc(p):
-    """p['steps'] = [{name (S device, e.g. 'S0'), action: IL (optional), transition: IL condition (without TRAN)}];
-    p['jump'] = step name the last transition jumps back to (default: first step); jump: '' = end step."""
-    steps = p['steps']
-    jump = p.get('jump', steps[0]['name'])
-    out, acts, trs = [], [], []
-    lid, order, y, prev = 1, 1, 7, None
-    ids = {}
-    for k, st in enumerate(steps):
-        sn = st['name']
-        sid = lid; lid += 1; ids[sn] = sid
-        cin = (f'<connectionPointIn>{_conn(prev, 10, y, 10, y - 6, "")}@@{sn}@@</connectionPointIn>' if prev
-               else f'<connectionPointIn>@@{sn}@@</connectionPointIn>')
-        out.append(f'<step localId="{sid}" height="6" width="14" name={quoteattr(sn)}'
-                   + (' initialStep="true"' if k == 0 else '') + f' executionOrderId="{order}"><position x="3" y="{y}" />{cin}'
-                   '<connectionPointOut formalParameter="1" /><connectionPointOutAction formalParameter="2" />'
-                   f'<addData><data name="stepInformation" handleUnknown="preserve"><stepInformation endStep="false" '
-                   f'startStep="{"true" if k == 0 else "false"}" stepProperty="" stepPropertyTarget="" stepDevice={quoteattr(sn)} />'
-                   '</data></addData></step>'); order += 1
-        if st.get('action'):
-            an = f'{p["name"]}_Act_{sn}'
-            acts.append(f'<action name={quoteattr(an)}><body>{_mld(st["action"])}</body></action>')
-            out.append(f'<actionBlock localId="{lid}" width="12" height="4" executionOrderId="{order}"><position x="25" y="{y + 1}" />'
-                       f'<connectionPointIn>{_conn(sid, 25, y + 3, 17, y + 3, "2")}</connectionPointIn><action localId="0">'
-                       f'<relPosition x="0" y="0" /><reference name={quoteattr(an)} /></action></actionBlock>')
-            lid += 1; order += 1
-        tn = f'{p["name"]}_Trn_{sn}'
-        trs.append(f'<transition name={quoteattr(tn)}><body>{_mld((st.get("transition") or "LD SM400") + chr(10) + "TRAN")}</body></transition>')
-        ty = y + 12
-        out.append(f'<transition localId="{lid}" height="6" width="12" executionOrderId="{order}"><position x="7" y="{ty}" />'
-                   f'<connectionPointIn>{_conn(sid, 10, ty, 10, y + 6, "1")}</connectionPointIn><condition><reference name={quoteattr(tn)} />'
-                   f'</condition><addData><data name="transitionInformation" handleUnknown="preserve"><transitionInformation '
-                   f'transitionDevice="TR{k}" /></data></addData></transition>')
-        prev = lid; lid += 1; order += 1; y = ty + 12
-    xml = ''.join(out)
-    if jump:
-        if jump not in ids:
-            raise ValueError(f'jump target {jump!r} is not a step')
-        xml = xml.replace(f'@@{jump}@@', _conn(prev, 10, 7, 10, y - 6, ""))
-    else:
-        xml += (f'<step localId="{lid}" height="6" width="14" name="EndStep" executionOrderId="{order}"><position x="3" y="{y}" />'
-                f'<connectionPointIn>{_conn(prev, 10, y, 10, y - 6, "")}</connectionPointIn><connectionPointOut formalParameter="1" />'
-                '<connectionPointOutAction formalParameter="2" /><addData><data name="stepInformation" handleUnknown="preserve">'
-                '<stepInformation endStep="true" startStep="false" stepProperty="" stepPropertyTarget="" stepDevice="" /></data>'
-                '</addData></step>')
-    xml = re.sub(r'@@[^@]+@@', '', xml).replace('<connectionPointIn></connectionPointIn>', '')
-    return (f'<actions>{"".join(acts)}</actions><transitions>{"".join(trs)}</transitions>'
-            f'<body><SFC>{xml}</SFC></body>')
+    """p['chart'] (see _Chart) or the simple form p['steps'] = [{name, action, transition}] + p['jump']."""
+    chart = p.get('chart')
+    if not chart:
+        chart = []
+        for st in p['steps']:
+            chart += [{'step': st['name'], 'action': st.get('action')}, {'when': st.get('transition')}]
+        jump = p.get('jump', p['steps'][0]['name'])
+        chart.append({'jump': jump} if jump else {'end': True})
+    c = _Chart(p['name'])
+    c.seq(chart, 10, 7, None, first=True)
+    return c.xml()
+
+
+GXW3_DIR = os.environ.get('GXW3_DIR', r'C:\Program Files (x86)\MELSOFT\GPPW3')
+
+
+def _lib(name):
+    import sqlite3
+    return sqlite3.connect(f'file:{os.path.join(GXW3_DIR, name)}?mode=ro', uri=True)
+
+
+def block_pins(typ):
+    """Pin layout of an FBD block from GX Works3's own libraries:
+    IEC functions/FBs (SlibDataBase) or MELSEC instructions (MlibDatabase).
+    -> dict(kind 'func'|'fb'|'instr', eneno, ins [names], outs [names], extensible)"""
+    for dbn in ('SlibDataBase.db', 'MlibDatabase.db'):
+        c = _lib(dbn)
+        r = c.execute('select Id, PouKindId, IsENENO, ReturnValueTypeId from InstructionTable where InstructionName=? '
+                      'order by Id limit 1', (typ,)).fetchone()
+        if not r:
+            continue
+        iid, pk, en, ret = r
+        args = c.execute('select LabelName, ClassId from ArgumentTable where InstructionId=? order by ArgumentNo', (iid,)).fetchall()
+        ins = [n for n, k in args if k in (7, 8, 21)]
+        outs = [n for n, k in args if k in (9, 10)]
+        inouts = [n for n, k in args if k == 11]
+        if dbn.startswith('Mlib'):
+            return dict(kind='instr', eneno=True, ins=['EN'] + ins + inouts, outs=['ENO'] + outs + inouts, extensible=False)
+        ext = len(ins) > 3 and all(re.fullmatch(r'IN\d+', n) for n in ins)
+        kind = 'fb' if pk == 1 else 'func'
+        outs = outs + ([''] if kind == 'func' and ret != 290 else [])
+        return dict(kind=kind, eneno=bool(en), ins=(['EN'] if en else []) + ins + inouts,
+                    outs=(['ENO'] if en else []) + outs + inouts, extensible=ext)
+    raise ValueError(f'unknown FBD block type {typ!r} (not an instruction, function or FB of GX Works3)')
 
 
 def _fbd(p):
-    """p['blocks'] = [{type: 'MOV', in: {'EN': 'SM400', 's': 'D0'}, out: {'d': 'D1'}}] - each block in its own row;
-    inputs/outputs are devices, labels or constants. Pins left out stay unconnected."""
-    out, lid, order, y = [], 1, 1, 4
-    for b in p['blocks']:
-        ins, outs = list((b.get('in') or {}).items()), list((b.get('out') or {}).items())
-        if 'EN' not in dict(ins):
-            ins.insert(0, ('EN', 'SM400'))
-        in_pins = [n for n, _ in ins]
-        out_pins = ['ENO'] + [n for n, _ in outs if n != 'ENO']
-        h = 6 + 4 * max(len(in_pins), len(out_pins))
-        bid = lid; lid += 1
-        var_ids = {}
-        for i, (pin, expr) in enumerate(ins):
-            var_ids[pin] = lid
-            out.append(f'<inVariable localId="{lid}" height="4" width="13" executionOrderId="{order}"><position x="6" y="{y + 4 + 4 * i}" />'
-                       f'<expression>{escape(str(expr))}</expression></inVariable>'); lid += 1; order += 1
-        iv = ''.join(f'<variable formalParameter={quoteattr(pin)}><connectionPointIn><relPosition x="0" y="{6 + 4 * i}" />'
-                     f'{_conn(var_ids[pin], 21, y + 6 + 4 * i, 19, y + 6 + 4 * i)}</connectionPointIn></variable>'
-                     for i, pin in enumerate(in_pins))
+    """p['blocks'] = [{id: 'b1', type: 'MOV' | 'ADD' | 'GT_E' | 'TON' | any GX Works3 instruction/function/FB,
+                       in: {pin: value}, out: {pin: device}, instance: 'T1' (FB only, default <id>)}].
+    Pins come from GX Works3's libraries (MOV: EN s / ENO d; ADD: IN1 IN2.. / return value; TON: IN PT / Q ET).
+    A value '@b1.Q' wires the input to output pin Q of block b1; '@b1' = return value of function b1.
+    'out' key '' (or 'OUT') = return value of a function. EN defaults to SM400 where the block has EN."""
+    blocks = p['blocks']
+    ids = {b.get('id') or f'b{n + 1}': n for n, b in enumerate(blocks)}
+    info = [block_pins(b['type']) for b in blocks]
+    depth = {}
+
+    def src_of(v):
+        sb, pin = (v[1:].split('.', 1) + [None])[:2]
+        if sb not in ids:
+            raise ValueError(f'unknown block {sb!r} in {v}')
+        if pin is None:
+            if '' not in info[ids[sb]]['outs']:
+                raise ValueError(f'{v}: block {sb} has no return value; name the pin ({info[ids[sb]]["outs"]})')
+            pin = ''
+        if pin not in info[ids[sb]]['outs']:
+            raise ValueError(f'{v}: {blocks[ids[sb]]["type"]} outputs are {info[ids[sb]]["outs"]}')
+        return ids[sb], pin
+
+    def dep(n):
+        if n not in depth:
+            depth[n] = 0
+            for v in (blocks[n].get('in') or {}).values():
+                if isinstance(v, str) and v.startswith('@'):
+                    depth[n] = max(depth[n], dep(src_of(v)[0]) + 1)
+        return depth[n]
+    for n in range(len(blocks)):
+        dep(n)
+    out, lid, order, rows, geo = [], 1, 1, {}, {}
+    p.setdefault('_locals', [])
+    order_idx = sorted(range(len(blocks)), key=lambda n: (depth[n], n))
+    for n in order_idx:
+        b, inf = blocks[n], info[n]
+        given = dict(b.get('in') or {})
+        if inf['eneno'] and 'EN' not in given:
+            given['EN'] = 'SM400'
+        for k in given:
+            if k not in inf['ins']:
+                raise ValueError(f'{b["type"]}: no input {k!r} (inputs: {inf["ins"]})')
+        in_pins = [k for k in inf['ins'] if k in given] if inf['extensible'] else list(inf['ins'])
+        if inf['extensible'] and len([k for k in in_pins if k != 'EN']) < 2:
+            raise ValueError(f'{b["type"]} needs at least IN1 and IN2')
+        outv = {('' if k == 'OUT' else k): v for k, v in (b.get('out') or {}).items()}
+        for k in outv:
+            if k not in inf['outs']:
+                raise ValueError(f'{b["type"]}: no output {k!r} (outputs: {inf["outs"]})')
+        bx, by = 21 + depth[n] * 34, rows.get(depth[n], 4)
+        h = 6 + 4 * max(len(in_pins), len(inf['outs']), 1)
+        geo[n] = dict(bx=bx, by=by, h=h, ins=in_pins, given=given, outv=outv)
+        rows[depth[n]] = by + h + 4
+    bid_of = {}
+    for n in order_idx:
+        bid_of[n] = lid; lid += 1
+    for n in order_idx:
+        b, inf, g = blocks[n], info[n], geo[n]
+        bx, by, bid = g['bx'], g['by'], bid_of[n]
+        iv = []
+        for i, pin in enumerate(g['ins']):
+            py = by + 6 + 4 * i
+            c = ''
+            if pin in g['given']:
+                v = g['given'][pin]
+                if isinstance(v, str) and v.startswith('@'):
+                    sn, spin = src_of(v)
+                    sg = geo[sn]
+                    # a function's return value is addressed by the function name on wires (as GX Works3 saves it)
+                    c = _conn(bid_of[sn], bx, py, sg['bx'] + 13, sg['by'] + 6 + 4 * info[sn]['outs'].index(spin),
+                              spin or blocks[sn]['type'])
+                else:
+                    out.append(f'<inVariable localId="{lid}" height="4" width="13" executionOrderId="{order}"><position x="{bx - 15}" '
+                               f'y="{py - 2}" /><expression>{escape(str(v))}</expression></inVariable>')
+                    c = _conn(lid, bx, py, bx - 2, py); lid += 1; order += 1
+            iv.append(f'<variable formalParameter={quoteattr(pin)}><connectionPointIn><relPosition x="0" y="{6 + 4 * i}" />{c}'
+                      '</connectionPointIn></variable>')
         ov = ''.join(f'<variable formalParameter={quoteattr(pin)}><connectionPointOut><relPosition x="13" y="{6 + 4 * j}" />'
-                     '</connectionPointOut></variable>' for j, pin in enumerate(out_pins))
+                     '</connectionPointOut></variable>' for j, pin in enumerate(inf['outs']))
         border = order; order += 1
-        pinfo = ''.join(f'<parameterInformation formalParameter={quoteattr(pin)} localId="{1000 + bid * 20 + k}" executionOrder="{border}" />'
-                        for k, pin in enumerate(in_pins + out_pins))
-        out.append(f'<block localId="{bid}" width="13" height="{h}" typeName={quoteattr(b["type"])} executionOrderId="{border}">'
-                   f'<position x="21" y="{y}" /><inputVariables>{iv}</inputVariables><inOutVariables /><outputVariables>{ov}</outputVariables>'
-                   '<addData><data name="blockInformation" handleUnknown="preserve"><blockInformation canEditLabel="false" extensible="false" />'
-                   f'</data><data name="parameterInformations" handleUnknown="preserve"><parameterInformations>{pinfo}'
-                   '</parameterInformations></data></addData></block>')
-        for pin, expr in outs:
-            j = out_pins.index(pin)
-            out.append(f'<outVariable localId="{lid}" height="4" width="13" executionOrderId="{order}"><position x="38" y="{y + 4 + 4 * j}" />'
-                       f'<connectionPointIn><relPosition x="0" y="2" />{_conn(bid, 38, y + 6 + 4 * j, 34, y + 6 + 4 * j, pin)}'
+        pinfo = ''.join(f'<parameterInformation formalParameter={quoteattr(pin)} localId="{5000 + bid * 40 + k}" executionOrder="{border}" />'
+                        for k, pin in enumerate(g['ins'] + inf['outs']))
+        inst = ''
+        if inf['kind'] == 'fb':
+            iname = b.get('instance') or (b.get('id') or f'b{n + 1}')
+            inst = f' instanceName={quoteattr(iname)}'
+            p['_locals'].append({'name': iname, 'type': b['type']})
+        out.append(f'<block localId="{bid}" width="13" height="{g["h"]}" typeName={quoteattr(b["type"])}{inst} executionOrderId="{border}">'
+                   f'<position x="{bx}" y="{by}" /><inputVariables>{"".join(iv)}</inputVariables><inOutVariables /><outputVariables>{ov}'
+                   '</outputVariables><addData><data name="blockInformation" handleUnknown="preserve"><blockInformation canEditLabel="false" '
+                   f'extensible="{"true" if inf["extensible"] else "false"}" /></data><data name="parameterInformations" handleUnknown="preserve">'
+                   f'<parameterInformations>{pinfo}</parameterInformations></data></addData></block>')
+        for pin, expr in g['outv'].items():
+            j = inf['outs'].index(pin)
+            py = by + 6 + 4 * j
+            out.append(f'<outVariable localId="{lid}" height="4" width="13" executionOrderId="{order}"><position x="{bx + 17}" y="{py - 2}" />'
+                       f'<connectionPointIn><relPosition x="0" y="2" />{_conn(bid, bx + 17, py, bx + 13, py, pin)}'
                        f'</connectionPointIn><expression>{escape(str(expr))}</expression></outVariable>'); lid += 1; order += 1
-        y += h + 4
     return f'<body WorksheetName="ProgramBody"><LD>{"".join(out)}</LD></body>'
 
 
@@ -206,7 +421,9 @@ def build_xml(spec, plc_type='R04'):
         if (p.get('language') or '').upper() == 'SFC':
             extra = (f'<addData><data name="{NS}pouProperties" handleUnknown="implementation"><pouProperties '
                      f'title={quoteattr(p.get("title") or p["name"])} sfcBlockNo="{int(p.get("block", 0))}" /></data></addData>')
-        pous += f'<pou name={quoteattr(p["name"])} pouType="program">{_interface(p)}{_body(p)}{extra}</pou>'
+        body = _body(p)
+        q = dict(p, locals=(p.get('locals') or []) + p.get('_locals', []))
+        pous += f'<pou name={quoteattr(p["name"])} pouType="program">{_interface(q)}{body}{extra}</pou>'
         res += (f'<resource name={quoteattr(p.get("file") or p["name"])}><pouInstance name={quoteattr(p["name"])} typeName="">'
                 f'<addData><data name="{NS}pouInstancePosition" handleUnknown="implementation"><pouInstancePosition order="0" /></data>'
                 f'<data name="{NS}pouInstanceExecuteOrder" handleUnknown="implementation"><pouInstanceExecuteOrder order="1" /></data>'
@@ -314,10 +531,13 @@ def add(project, spec, save_as=''):
         src = project
         if any((p.get('language') or '').upper() == 'SFC' for p in spec.get('programs') or []):
             src, note = _ensure_step_relay(project, d)
-        ops = [{'op': 'import', 'xml': xml}, {'op': 'rebuild'},
-               {'op': 'save_as', 'path': target} if (save_as or src != project) else {'op': 'save'},
-               {'op': 'export', 'xml': chk}]
-        res = run_job(src, ops)
+        # import and save first; Rebuild in the same session as the import reports false errors for SFC,
+        # so the saved project is reopened (as GX Works3 does) before Rebuild All
+        res = run_job(src, [{'op': 'import', 'xml': xml},
+                            {'op': 'save_as', 'path': target} if (save_as or src != project) else {'op': 'save'}])
+        if res.get('ok', True) or all(st.get('op') != 'save_as' or st.get('rc') == '0x0' for st in res.get('steps', [])):
+            res2 = run_job(target, [{'op': 'rebuild'}, {'op': 'save'}, {'op': 'export', 'xml': chk}])
+            res = dict(ok=res2.get('ok'), steps=res.get('steps', []) + res2.get('steps', []))
         if note:
             res['note'] = note
         names = export_names(chk) if os.path.exists(chk) else {}

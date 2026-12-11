@@ -97,14 +97,18 @@ def run(job):
                 st.update(rc=rc_hex(rc), export_errors=n.value)
             elif k == 'rebuild':
                 e, w, cw, rc = c_ulong(), c_ulong(), c_ulong(), c_long()
-                pr.call(REBUILD, [POINTER(CallID), c_long, c_long, POINTER(c_ulong), POINTER(c_ulong), POINTER(c_ulong),
-                                  POINTER(c_long)], byref(pr.cid), 1, 0, byref(e), byref(w), byref(cw), byref(rc))
+                # label assignment 2 (reassign all) checks every program, SFC included; 1 skips the check when
+                # the project holds SFC (rc 0x1AA6, error count 0 even with errors)
+                for la in (2, 1):
+                    e, w, cw, rc = c_ulong(), c_ulong(), c_ulong(), c_long()
+                    pr.call(REBUILD, [POINTER(CallID), c_long, c_long, POINTER(c_ulong), POINTER(c_ulong), POINTER(c_ulong),
+                                      POINTER(c_long)], byref(pr.cid), la, 0, byref(e), byref(w), byref(cw), byref(rc))
+                    if (rc.value & 0xffffffff) != 0x1001:
+                        break
                 b, rc2 = c_long(), c_long()
                 pr.call(IS_COMPILED, [POINTER(CallID), POINTER(c_long), POINTER(c_long)], byref(pr.cid), byref(b), byref(rc2))
                 st.update(rc=rc_hex(rc), errors=e.value, warnings=w.value, compiled=bool(b.value))
-                # 0x1AA6 is returned when the project holds SFC programs; GX Works3's own Rebuild All then shows
-                # Error 0 / Warning 0, so it is not a failure when the error count is 0.
-                if e.value or (rc.value and (rc.value & 0xffffffff) != 0x1AA6):
+                if e.value or rc.value:
                     out['ok'] = False
             elif k == 'save':
                 rc = c_long()

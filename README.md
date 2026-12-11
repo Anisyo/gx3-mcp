@@ -78,8 +78,8 @@ Online writes and RUN/STOP are refused unless the server runs with `GX3MCP_ALLOW
 - Compiling and downloading stay in GX Works3.
 - Rungs with instructions whose MIL form is unknown (`$MOV`, `BKCMP`, `S.xxx` …) are written as LD only;
   that POU's MIL is cleared and GX Works3 regenerates it on Rebuild All.
-- SFC (linear step chains with actions/transitions, jump or end step) and FBD (instruction/FB blocks) are created
-  through `gx3_add_objects`; selection/simultaneous branches in SFC are not generated yet.
+- SFC with selection / simultaneous branches and jumps, and FBD with wired instruction / function / FB blocks are
+  created through `gx3_add_objects` (pins checked against GX Works3's own libraries).
 - External Device Configuration: after an edit, the drawn layout is reset and GX Works3 redraws
   it from the connection table (icons are re-placed automatically).
 

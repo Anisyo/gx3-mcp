@@ -265,11 +265,15 @@ def gx3_add_objects(path: str, spec: dict, save_as: str = '') -> str:
             programs:[{name, language:'ST'|'LD', file:<program file, default name>, execution:'scan'|'fixed'|..., locals, body}],
             labels:[{name, type, comment, address:'D100'}]}
     body: ST text, or for LD the IL as in ladder_write (one instruction per line, e.g. 'LD i_En', 'OUT tOn K5', 'LD tOn.S').
-    SFC program: language 'SFC', steps:[{name:'S0', action: IL (optional), transition: IL condition e.g. 'LD X100'}],
-      jump: step the last transition returns to (default first step; '' = end step), title, block (SFC block no.).
+    SFC program: language 'SFC', chart: list alternating steps and transitions:
+      {'step':'S1','action': IL}, {'when': IL condition e.g. 'LD X100'},
+      {'select': [branch, ...]} after a step (each branch starts with 'when'; a branch without jump/end continues
+      at the step after the block), {'parallel': [branch, ...]} after a transition (branches start and end with a
+      step; a 'when' must follow), {'jump':'S0'}, {'end': True}. Simple form: steps:[{name, action, transition}].
       Step relay S is set to 8K points automatically when the project has none.
-    FBD program: language 'FBD', blocks:[{type:'MOV', in:{'EN':'SM400','s':'D0'}, out:{'d':'D1'}}] (one row per block;
-      any GX Works3 instruction/function/FB name and its pin names; EN defaults to SM400).
+    FBD program: language 'FBD', blocks:[{id, type, in:{pin: value | '@id.pin' | '@id'}, out:{pin: device}, instance}]:
+      any GX Works3 instruction (MOV: EN s/ENO d), IEC function (ADD: IN1 IN2 -> return '@id') or FB (TON: IN PT/Q ET,
+      instance becomes a local label). Pins are checked against GX Works3's libraries; EN defaults to SM400.
     Types: BOOL INT DINT WORD DWORD REAL LREAL TIME STRING(n) TIMER COUNTER, 'INT[0..9]', struct or FB names.
     Default writes in place after a .bak.gx3 copy; give save_as for a new file (recommended)."""
     src = os.path.abspath(path)
