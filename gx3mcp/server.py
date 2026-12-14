@@ -6,6 +6,7 @@ After saving, open the project in GX Works3 and run Convert > Rebuild All before
 """
 import json
 import os
+import shutil
 import re
 import struct
 
@@ -276,7 +277,11 @@ def gx3_add_objects(path: str, spec: dict, save_as: str = '') -> str:
     spec = {structs:[{name, members:[{name,type,comment}]}],
             fbs:[{name, language:'ST'|'LD', file:'FBFILE', inputs/outputs/inouts/locals:[{name,type,comment}], body}],
             programs:[{name, language:'ST'|'LD', file:<program file, default name>, execution:'scan'|'fixed'|..., locals, body}],
-            labels:[{name, type, comment, address:'D100'}]}
+            functions:[{name, language:'ST'|'LD', file:'FUNFILE', return_type:'INT', inputs/outputs/locals, body}],
+            labels:[{name, type, comment, address:'D100'}], remove_labels:[names]}
+    Objects that already exist are replaced: give an existing FB/function with a new interface to edit it (its body
+    must be given again). Global labels are merged into the existing list (same name = updated).
+    An existing ladder program listed without a body keeps its rungs (to change only its locals).
     body: ST text, or for LD the IL as in ladder_write (one instruction per line, rungs separated by a blank line,
       e.g. 'LD i_En', 'OUT tOn K5', 'LD tOn.S'). A ladder program body may call FBs: 'FBCALL inst pin:=X0 out=>D0'
       (declare inst in locals). Bodies are checked after import: empty_bodies lists any that did not arrive.
@@ -309,6 +314,153 @@ def gx3_add_objects(path: str, spec: dict, save_as: str = '') -> str:
         out.append('steps: ' + json.dumps(r.get('steps', [])))
         out.append('Rebuild errors are listed in GX Works3 (open the file > Convert > Rebuild All).')
     return '\n'.join(out)
+
+
+KINDS = {'program': 1, 'fb_file': 8, 'fun_file': 16, 'fb': 32, 'function': 256, 'global_list': 2048, 'struct': 4096}
+
+
+def _target(path, save_as):
+    src = os.path.abspath(path)
+    k = os.path.normcase(src)
+    if k in OPEN and OPEN[k].changed:
+        raise ProjectError(f'{path} has unsaved MCP edits: call gx3_save first')
+    if save_as:
+        dst = os.path.abspath(save_as)
+        if os.path.exists(dst):
+            raise ProjectError(f'{save_as} exists')
+        shutil.copy2(src, dst)
+        return src, dst
+    shutil.copy2(src, src[:-4] + '.bak.gx3')
+    return src, src
+
+
+def _steps(r):
+    return [s for s in r.get('steps', []) if s['op'] not in ('open', 'close')]
+
+
+_TYPES = {}
+
+
+def _plc_codes(name):
+    if not _TYPES:
+        for sid, sn in openif.run_job('', [], product=True).get('series', []):
+            for tid, tn in openif.run_job('', [], product=True, series=sid).get('types', []):
+                _TYPES[tn.upper()] = (sid, tid, sn)
+    n = name.upper().replace('CPU', '') if name.upper() not in _TYPES else name.upper()
+    if n not in _TYPES:
+        raise ProjectError(f'unknown CPU {name}; known: {", ".join(sorted(_TYPES))}')
+    return _TYPES[n]
+
+
+@mcp.tool()
+def gx3_new_project(path: str, cpu: str = 'R04', language: str = 'LD', title: str = '') -> str:
+    """Create a new, empty GX Works3 project (.gx3) through GX Works3 (hidden, ~30 s).
+    cpu: R00..R120, R04EN, R08P/PSF/SF (process/safety), RJ72GF15-T2, L04H/L08H/L16H, FX5U/FX5UJ/FX5S, R16NC
+    (exact list from GX Works3: call gx3_plc_types). language of the first program: LD, ST, SFC, FBD."""
+    dst = os.path.abspath(path)
+    if os.path.exists(dst):
+        raise ProjectError(f'{path} exists')
+    sid, tid, sn = _plc_codes(cpu)
+    lang = {'LD': 1, 'LADDER': 1, 'ST': 2, 'SFC': 3, 'FBD': 4, 'FBD/LD': 4}[language.upper()]
+    r = openif.run_job(dst, [{'op': 'save'}], create={'series': sid, 'type': tid, 'language': lang, 'title': title,
+                                                     'save_type': 1})
+    ok = r.get('ok') and os.path.exists(dst)
+    return f"{'OK' if ok else 'FAILED'}: {dst} ({sn} {cpu.upper()}, {language.upper()})" + ('' if ok else '\n' + json.dumps(r))
+
+
+@mcp.tool()
+def gx3_plc_types() -> str:
+    """CPU models this GX Works3 install can create, by series (from GX Works3 itself)."""
+    _plc_codes('R04')
+    by = {}
+    for n, (_, _, sn) in _TYPES.items():
+        by.setdefault(sn, []).append(n)
+    return '\n'.join(f'{k}: {", ".join(v)}' for k, v in by.items())
+
+
+@mcp.tool()
+def gx3_objects(path: str) -> str:
+    """List a project's objects as GX Works3 sees them: programs, FBs, functions, structures, global label
+    lists, POUs locked with a block password, CPU type."""
+    r = openif.run_job(os.path.abspath(path), [{'op': 'plc_type'}, {'op': 'pou_names', 'type': 1}, {'op': 'pou_names', 'type': 32},
+                                             {'op': 'pou_names', 'type': 256}, {'op': 'sdt_names'}, {'op': 'global_lists'},
+                                             {'op': 'locked_pous', 'type': 0}])
+    st = _steps(r)
+    if len(st) < 7:
+        return 'FAILED: ' + json.dumps(r)
+    _plc_codes('R04')
+    names = {t: n for n, (_, t, _) in _TYPES.items()}
+    return '\n'.join([f"cpu: {names.get(st[0].get('type'), st[0].get('type'))}",
+                      f"programs: {st[1]['names']}", f"function blocks: {st[2]['names']}", f"functions: {st[3]['names']}",
+                      f"structures: {st[4]['names']}", f"global label lists: {st[5]['names']}",
+                      f"block-password locked: {st[6]['names']}"])
+
+
+@mcp.tool()
+def gx3_object_edit(path: str, action: str, name: str, kind: str, new_name: str = '', save_as: str = '') -> str:
+    """Delete or rename a project object through GX Works3, then save.
+    action: 'delete' | 'rename'. kind: program | fb | function | struct | global_list | fb_file | fun_file.
+    Rename does not update callers (same as GX Works3): fix references, then gx3_rebuild.
+    Default writes in place after a .bak.gx3 copy; give save_as for a new file."""
+    if kind not in KINDS or action not in ('delete', 'rename'):
+        raise ProjectError(f'kind one of {list(KINDS)}, action delete|rename')
+    src, dst = _target(path, save_as)
+    op = {'op': action, 'name': name, 'type': KINDS[kind]}
+    if action == 'rename':
+        op['new'] = new_name
+    r = openif.run_job(dst, [op, {'op': 'save'}])
+    _drop_cache(src, dst)
+    st = _steps(r)
+    msg = {'0x1902': 'not found', '0x1001': 'not allowed for this kind'}.get(st[0].get('rc'), st[0].get('rc')) if st else ''
+    return f"{'OK' if r.get('ok') and st and st[0]['rc'] == '0x0' else 'FAILED'}: {action} {kind} {name} ({msg}) -> {dst}"
+
+
+@mcp.tool()
+def gx3_change_cpu(path: str, cpu: str, save_as: str = '') -> str:
+    """Change the project's CPU type (e.g. R04 -> R08, within or across series as GX Works3 allows), then save.
+    Give save_as to keep the original."""
+    sid, tid, sn = _plc_codes(cpu)
+    src, dst = _target(path, save_as)
+    r = openif.run_job(dst, [{'op': 'change_plc', 'series': sid, 'type': tid, 'path': dst}, {'op': 'save'}, {'op': 'plc_type'}])
+    _drop_cache(src, dst)
+    st = _steps(r)
+    ok = r.get('ok') and st and st[0]['rc'] == '0x0' and st[-1].get('type') == tid
+    return f"{'OK' if ok else 'FAILED'}: {dst} -> {cpu.upper()}" + ('' if ok else '\n' + json.dumps(st))
+
+
+@mcp.tool()
+def gx3_block_password(path: str, pou: str, password: str, action: str = 'add', save_as: str = '') -> str:
+    """Block password on a POU (program, FB or function body protection; password 6-32 characters).
+    action 'add' (then save) | 'check' (tests the password against an existing lock). A locked body can no
+    longer be read or edited by this MCP's file-level tools."""
+    if not 6 <= len(password) <= 32:
+        raise ProjectError('block password must be 6-32 characters')
+    if action == 'add':
+        src, dst = _target(path, save_as)
+        r = openif.run_job(dst, [{'op': 'add_password', 'pou': pou, 'password': password}, {'op': 'save'}])
+        _drop_cache(src, dst)
+    else:
+        dst = os.path.abspath(path)
+        r = openif.run_job(dst, [{'op': 'unlock_password', 'pou': pou, 'password': password}])
+    st = _steps(r)
+    rc = st[0]['rc'] if st else '?'
+    lk = _steps(openif.run_job(dst, [{'op': 'locked_pous', 'type': 0}]))    # the list updates only after reopening
+    return (f"{'OK' if rc == '0x0' else 'FAILED'} ({ {'0x100a': 'invalid password', '0x1f00': 'wrong password'}.get(rc, rc) }): {dst}; "
+            f"locked POUs: {lk[0].get('names') if lk else '?'}")
+
+
+@mcp.tool()
+def gx3_verify(path: str, other: str, report_dir: str = '') -> str:
+    """Compare two projects with GX Works3's verify (programs, parameters, labels...). Returns identical or not;
+    GX Works3 writes its report into report_dir (default: a folder next to path)."""
+    a = os.path.abspath(path)
+    rep = os.path.abspath(report_dir) if report_dir else a[:-4] + '_verify'
+    r = openif.run_job(a, [{'op': 'verify', 'other': os.path.abspath(other), 'report': rep}])
+    st = _steps(r)
+    if not st or st[0]['rc'] != '0x0':
+        return 'FAILED: ' + json.dumps(r)
+    files = [os.path.join(rep, f) for f in os.listdir(rep)] if os.path.isdir(rep) else []
+    return f"{'IDENTICAL' if st[0]['identical'] else 'DIFFERENT'}; report: {files or rep}"
 
 
 @mcp.tool()

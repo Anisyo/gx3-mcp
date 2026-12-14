@@ -57,6 +57,9 @@ Close the project in GX Works3 before editing it with the MCP.
 | Ethernet: External Device Configuration | `ext_devices`, `ext_device_edit` (SLMP, Socket, MELSOFT, Broadcast, Predefined protocol, MODBUS/TCP on RJ71EN71) |
 | Ethernet: Simple CPU Communication | `simple_cpu_comm`, `simple_cpu_comm_edit` (Read/Write, on request / fixed interval, MELSEC, MODBUS/TCP, other vendors) |
 | New structs / FBs / programs (LD, ST, SFC, FBD) / global labels | `gx3_add_objects` (through GX Works3's own OpenIF interface, runs GX hidden), `gx3_rebuild`, `gx3_export_xml` |
+| New project (R / LHCPU / FX5 / NC), change CPU | `gx3_new_project`, `gx3_plc_types`, `gx3_change_cpu` |
+| Project objects: list, delete, rename | `gx3_objects`, `gx3_object_edit` (program, FB, function, struct, global label list, FB/FUN file) |
+| Block password, verify two projects | `gx3_block_password`, `gx3_verify` |
 | System configuration | `module_config`, `module_config_set` (main base / power supply) |
 | Online (SLMP) | `plc_info`, `plc_read`, `plc_write`, `plc_run_stop` |
 
@@ -85,6 +88,11 @@ Online writes and RUN/STOP are refused unless the server runs with `GX3MCP_ALLOW
   body compiles with 0 errors.
 - SFC with selection / simultaneous branches and jumps, and FBD with wired instruction / function / FB blocks are
   created through `gx3_add_objects` (pins checked against GX Works3's own libraries).
+- Editing existing objects: give an existing FB / function to `gx3_add_objects` again with its new interface (and
+  body) to replace it; global labels are merged (`remove_labels` deletes). Rename does not update callers.
+- Label names that read as a device (`xA` = XA, `d10`) or are an instruction / standard FB name (`tOn` = TON,
+  `Stop`, `MAX`) compile into errors: `gx3_add_objects` refuses them with the reason.
+- FBCALL works in program and FB ladder bodies, nested FB instances and TIMER locals included.
 - External Device Configuration: after an edit, the drawn layout is reset and GX Works3 redraws
   it from the connection table (icons are re-placed automatically).
 

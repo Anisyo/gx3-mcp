@@ -132,7 +132,7 @@ class Project:
         L = self.labels
         want = set(names)
         for t in L.tables():
-            if L.kind.get(t) == kind and {r['name'] for (lid, _), r in L.rows.items() if lid == t} == want:
+            if L.kind.get(t) == kind and {r['name'] for (lid, _), r in L.rows.items() if lid == t} - {'EN', 'ENO'} == want:
                 return (t,)
         return ()
 
@@ -192,13 +192,13 @@ class Project:
             out.append(dict(id=rid, pos=pos, blocktype=bt, il=il))
         return out
 
-    def ld_write(self, pou, rungs, mode='append', at=None, count=None, local_names=None):
+    def ld_write(self, pou, rungs, mode='append', at=None, count=None, local_names=None, local_kind=5121):
         """rungs: list of IL lists. mode: replace (whole POU) | append (before END) | insert (before rung #at)
         | overwrite (rungs at..at+count-1 replaced)"""
         p = self.pou(pou)
         if p['lang'] != 'Ladder':
             raise ProjectError(f"{p['name']} is {p['lang']}, not ladder")
-        loc = self.local_tables(p) or (self.table_with(local_names) if local_names else ())
+        loc = (self.table_with(local_names, local_kind) if local_names else ()) or self.local_tables(p)
         enc = []
         mil_ok = True
         for il in rungs:

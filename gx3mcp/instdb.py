@@ -121,3 +121,29 @@ def exists(op):
 def unverified_vts(op):
     s = sig(op)
     return [] if not s or not s[3] else [v for v in s[3] if v not in VERIFIED_VT]
+
+
+@functools.lru_cache(maxsize=None)
+def _all_names():
+    """every instruction / standard function / FB name (MlibDatabase + SlibDataBase)"""
+    out = set()
+    for f in (MLIB, os.path.join(GXW3_DIR, 'SlibDataBase.db')):
+        if os.path.exists(f):
+            db = sqlite3.connect(f'file:{f}?mode=ro', uri=True)
+            out |= {n.upper() for (n,) in db.execute('select distinct InstructionName from InstructionTable') if n}
+            db.close()
+    return frozenset(out)
+
+
+_DEV_HEX = re.compile(r'(X|Y|B|W|SB|SW|DX|DY|H)[0-9A-F]+', re.I)
+_DEV_DEC = re.compile(r'(M|L|F|V|S|D|R|ZR|RD|T|ST|C|LC|LT|LST|SM|SD|Z|LZ|TS|TC|TN|CS|CC|CN|STS|STC|STN|LTS|LTC|LTN|'
+                      r'LSTS|LSTC|LSTN|LCS|LCC|LCN|FX|FY|FD|K|E|P|I|J|N|BL|U)[0-9]+(\.[0-9A-F])?', re.I)
+
+
+def bad_label(name):
+    """why GX Works3 refuses `name` as a label (it parses as a device/constant or is an instruction/FB name), or ''"""
+    if _DEV_HEX.fullmatch(name) or _DEV_DEC.fullmatch(name):
+        return 'reads as a device or constant'
+    if name.upper() in _all_names():
+        return 'is an instruction / standard FB name'
+    return ''

@@ -418,6 +418,16 @@ def build_xml(spec, plc_type='R04'):
                  f'<data name="{NS}pouProperties" handleUnknown="implementation"><pouProperties isEnEno="false" isMcMcr="false" /></data>'
                  f'<data name="{NS}pouFolder" handleUnknown="implementation"><pouFolder name={quoteattr(folder)} /></data>'
                  f'</addData></pou>')
+    fun_folders = []
+    for f in spec.get('functions') or []:
+        folder = f.get('file') or 'FUNFILE'
+        fun_folders.append(folder) if folder not in fun_folders else None
+        rt = f'<returnType>{_type(f.get("return_type") or "INT")}</returnType>'
+        itf = _interface(f).replace('<interface>', '<interface>' + rt, 1)
+        pous += (f'<pou name={quoteattr(f["name"])} pouType="function">{itf}{_body(f)}<addData>'
+                 f'<data name="{NS}pouProperties" handleUnknown="implementation"><pouProperties isEnEno="{"true" if f.get("en_eno") else "false"}" isMcMcr="false" /></data>'
+                 f'<data name="{NS}pouFolder" handleUnknown="implementation"><pouFolder name={quoteattr(folder)} /></data>'
+                 f'</addData></pou>')
     res = ''
     for i, p in enumerate(prgs):
         extra = ''
@@ -432,8 +442,10 @@ def build_xml(spec, plc_type='R04'):
                 f'<data name="{NS}pouInstanceExecuteOrder" handleUnknown="implementation"><pouInstanceExecuteOrder order="1" /></data>'
                 f'</addData></pouInstance><addData><data name="{NS}resourceExecutionType" handleUnknown="implementation">'
                 f'<resourceExecutionType type={quoteattr(p.get("execution") or "scan")} /></data></addData></resource>')
-    gv = f'<globalVars name="Global">' + ''.join(_var(v) for v in labels) + '</globalVars>' if labels else ''
+    raw = spec.get('_global_raw') or ''
+    gv = (f'<globalVars name="Global">' + raw + ''.join(_var(v) for v in labels) + '</globalVars>') if labels or raw else ''
     fold = ''.join(f'<folder name={quoteattr(n)} type="functionBlock" functionBlockType="subroutine" />' for n in folders)
+    fold += ''.join(f'<folder name={quoteattr(n)} type="function" functionType="subroutine" />' for n in fun_folders)
     return ('<?xml version="1.0" encoding="utf-8"?>\n'
             '<project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" '
             'xmlns="http://www.plcopen.org/xml/tc6_0201">'
@@ -471,20 +483,21 @@ def _gx_pids():
     return {int(l.split('","')[1]) for l in r.stdout.splitlines() if l.startswith('"GXW3')}
 
 
-def run_job(project, ops, timeout=600):
-    """Runs the 32-bit worker; GX Works3 runs hidden and any GX process it started is ended afterwards."""
+def run_job(project, ops, timeout=600, **extra):
+    """Runs the 32-bit worker; GX Works3 runs hidden and any GX process it started is ended afterwards.
+    extra job keys: create={series,type,language} (new project at `project`), product=True (+series, units)"""
     before = _gx_pids()
     try:
-        return _run_job(project, ops, timeout)
+        return _run_job(project, ops, timeout, extra)
     finally:
         for pid in _gx_pids() - before:
             subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True)
 
 
-def _run_job(project, ops, timeout):
+def _run_job(project, ops, timeout, extra=None):
     with tempfile.TemporaryDirectory(prefix='gx3oif_') as d:
         job = os.path.join(d, 'job.json')
-        json.dump({'project': project, 'ops': ops}, open(job, 'w', encoding='utf-8'))
+        json.dump(dict({'project': project, 'ops': ops}, **(extra or {})), open(job, 'w', encoding='utf-8'))
         worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'openif_worker.py')
         r = subprocess.run([python32(), '-I', worker, job], capture_output=True, text=True, timeout=timeout)
         line = (r.stdout.strip().splitlines() or [''])[-1]
@@ -557,7 +570,56 @@ def add(project, spec, save_as=''):
     """Import spec into project (in place, or into save_as), rebuild, verify by export."""
     project = os.path.abspath(project)
     target = os.path.abspath(save_as) if save_as else project
+    spec = dict(spec)
+    # GX Works3 compiles a label named like a device (xA = XA, d10) or an instruction/standard FB (tOn = TON)
+    # into errors that only its GUI shows: refuse those names up front
+    from . import instdb
+    bad = []
+    for k in ('fbs', 'functions', 'programs'):
+        for q in spec.get(k) or []:
+            for g in ('inputs', 'outputs', 'inouts', 'locals'):
+                bad += [f"{q['name']}.{v['name']} {instdb.bad_label(v['name'])}" for v in q.get(g) or []
+                        if instdb.bad_label(v['name'])]
+    bad += [f"{v['name']} {instdb.bad_label(v['name'])}" for v in spec.get('labels') or [] if instdb.bad_label(v['name'])]
+    bad += [f"{q['name']} {instdb.bad_label(q['name'])}" for k in ('fbs', 'functions', 'programs', 'structs')
+            for q in spec.get(k) or [] if instdb.bad_label(q['name'])]
+    if bad:
+        return {'ok': False, 'target': target, 'error': 'invalid names (rename them): ' + '; '.join(bad), 'steps': []}
+    from .project import Project as _P
+    pj = _P(project)
+    try:
+        cpu = pj.cpu()
+        have = {x['name']: x for x in pj.pous()}
+        # re-importing an existing ladder program empties it: keep its rungs unless a new body is given
+        progs = []
+        for q in spec.get('programs') or []:
+            x = have.get(q['name'])
+            if (x and x['lang'] == 'Ladder' and not (q.get('body') or '').strip()
+                    and (q.get('language') or 'LD').upper() in ('LD', 'LADDER')):
+                rungs = [r['il'] for r in pj.ld_rungs(q['name']) if r['il'] and r['il'] != ['END']]
+                if rungs and not any(l.startswith('#') for r in rungs for l in r):
+                    q = dict(q, body='\n\n'.join('\n'.join(r) for r in rungs))
+            progs.append(q)
+        spec['programs'] = progs
+    finally:
+        pj.close()
+    plc = cpu if cpu and cpu != '?' else 'R04'
     with tempfile.TemporaryDirectory(prefix='gx3oif_') as d:
+        # importing globalVars REPLACES the whole "Global" list: merge the existing labels in first
+        if spec.get('labels') or spec.get('remove_labels'):
+            pre = os.path.join(d, 'pre.xml')
+            run_job(project, [{'op': 'export', 'xml': pre}])
+            if os.path.exists(pre):
+                dx = open(pre, 'rb').read().decode('utf-16', 'ignore')
+                m = re.search(r'<globalVars name="Global"[^>]*>(.*?)</globalVars>', dx, re.S)
+                drop = {l['name'] for l in spec.get('labels') or []} | set(spec.get('remove_labels') or [])
+                # an exported variable's variableLineNumber addData makes GX skip it on import: strip it
+                keep = [re.sub(r'<addData>\s*<data name="[^"]*variableLineNumber".*?</addData>', '', v.group(0), flags=re.S)
+                        for v in re.finditer(r'<variable name="([^"]+)".*?</variable>', m.group(1), re.S)
+                        if v.group(1) not in drop] if m else []
+                spec['_global_raw'] = ''.join(keep)
+                if not spec.get('labels') and not keep:
+                    spec['_global_raw'] = ' '
         # GX Works3 imports FBD bodies only with import flags -1, and LD/SFC/FB bodies only with flags 1:
         # FBD programs go in a second import in the same session
         is_fbd = lambda q: (q.get('language') or '').upper() == 'FBD'
@@ -568,15 +630,26 @@ def add(project, spec, save_as=''):
         # each ladder program is imported on its own and saved: the body file that appears is that program's,
         # and its rungs are then written with the project editor (no compile needed to find it)
         ld = [q for q in prgs if is_ld(q)]
+        # a ladder FB body with FBCALL has no MIL form: import it with a marker rung, then write the real rungs
+        has_call = lambda q: (q.get('language') or 'ST').upper() in ('LD', 'LADDER') and re.search(
+            r'^\s*FBCALL\b', q.get('body') or '', re.M | re.I)
+        mfb = {}
+        fbs = []
+        for q in spec.get('fbs') or []:
+            if has_call(q):
+                mfb[q['name']] = (31000 + len(mfb), q)
+                q = dict(q, body=f'LD SM400\nMOV K{mfb[q["name"]][0]} D0')
+            fbs.append(q)
+        spec['fbs'] = fbs
         main = dict(spec, programs=[q for q in prgs if not is_fbd(q) and not is_ld(q)])
         ops = []
-        if any(main.get(k) for k in ('structs', 'fbs', 'programs', 'labels')):
+        if any(main.get(k) for k in ('structs', 'fbs', 'functions', 'programs', 'labels', '_global_raw')):
             xml = os.path.join(d, 'import.xml')
-            open(xml, 'w', encoding='utf-8').write(build_xml(main))
+            open(xml, 'w', encoding='utf-8').write(build_xml(main, plc))
             ops.append({'op': 'import', 'xml': xml, 'flags': 1})
         if fbd:    # FBD bodies arrive only with import flags -1
             xml = os.path.join(d, 'import_fbd.xml')
-            open(xml, 'w', encoding='utf-8').write(build_xml({'programs': fbd}))
+            open(xml, 'w', encoding='utf-8').write(build_xml({'programs': fbd}, plc))
             ops.append({'op': 'import', 'xml': xml, 'flags': -1})
         stages = []
         if ld:
@@ -584,7 +657,8 @@ def add(project, spec, save_as=''):
             ops.append({'op': 'save_as', 'path': stages[-1]})
             for k, q in enumerate(ld):
                 xml = os.path.join(d, f'import_ld{k}.xml')
-                open(xml, 'w', encoding='utf-8').write(build_xml({'programs': [q]}))
+                # the body is written afterwards: import the program empty (FBCALL / label rungs have no MIL form)
+                open(xml, 'w', encoding='utf-8').write(build_xml({'programs': [dict(q, body='')]}, plc))
                 stages.append(os.path.join(d, f'stage{k + 1}.gx3'))
                 ops += [{'op': 'import', 'xml': xml, 'flags': 1}, {'op': 'save_as', 'path': stages[-1]}]
         final = os.path.join(d, 'final.gx3')
@@ -599,7 +673,7 @@ def add(project, spec, save_as=''):
             src, note = _ensure_step_relay(project, d)
         res = run_job(src, ops)
         if os.path.exists(final):
-            if ld:
+            if ld or mfb:
                 from .project import Project
                 from .server import _rungs
                 seen = []
@@ -619,13 +693,35 @@ def add(project, spec, save_as=''):
                 def write(path, with_calls):
                     pj = Project(path)
                     try:
+                        if mfb:
+                            marks = {}
+                            for h, (lang, _) in pj.bodies().items():
+                                if lang == 'Ladder':
+                                    for r in pj.ld_rungs('?' + h):
+                                        m = re.fullmatch(r'MOV K(\d+) D0', ' '.join(r['il'][1:2]))
+                                        if r['il'][:1] == ['LD SM400'] and m:
+                                            marks[int(m.group(1))] = '?' + h
+                            for name, (mk, q) in mfb.items():
+                                if mk not in marks:
+                                    res['steps'].append({'op': 'ladder_write', 'pou': name, 'error': 'FB body not found'})
+                                    continue
+                                names = [v['name'] for k in ('inputs', 'outputs', 'inouts', 'locals') for v in q.get(k) or []]
+                                try:
+                                    n, _ = pj.ld_write(marks[mk], _rungs(q['body']), 'replace', local_names=names,
+                                                       local_kind=5126)
+                                    res['steps'].append({'op': 'ladder_write', 'pou': name, 'rungs': n})
+                                except Exception as ex:
+                                    res['steps'].append({'op': 'ladder_write', 'pou': name, 'error': str(ex)})
                         for q in ld:
                             if q['name'] not in bodies:
                                 continue
                             rungs = _rungs(q['body'])
                             loc = [v['name'] for v in (q.get('locals') or []) + q.get('_locals', [])]
-                            n, _ = pj.ld_write(bodies[q['name']], rungs, 'replace', local_names=loc or None)
-                            res['steps'].append({'op': 'ladder_write', 'pou': q['name'], 'rungs': n})
+                            try:
+                                n, _ = pj.ld_write(bodies[q['name']], rungs, 'replace', local_names=loc or None)
+                                res['steps'].append({'op': 'ladder_write', 'pou': q['name'], 'rungs': n})
+                            except Exception as ex:
+                                res['steps'].append({'op': 'ladder_write', 'pou': q['name'], 'error': str(ex)})
                         pj.save()
                     finally:
                         pj.close()
@@ -633,7 +729,7 @@ def add(project, spec, save_as=''):
                 # rungs written into a program that refer to its local labels / FB instances compile only after
                 # those labels have been assigned memory by one Rebuild: rebuild once with the bodies still
                 # empty when a program has locals, then write the bodies
-                if any((q.get('locals') or q.get('_locals')) and q['name'] in bodies for q in ld):
+                if mfb or any((q.get('locals') or q.get('_locals')) and q['name'] in bodies for q in ld):
                     pre = run_job(final, [{'op': 'rebuild'}, {'op': 'save'}])
                     res['steps'] += [dict(st, op='pre_' + st['op']) for st in pre.get('steps', [])]
                 write(final, True)
@@ -644,7 +740,8 @@ def add(project, spec, save_as=''):
         if note:
             res['note'] = note
         names = export_names(chk) if os.path.exists(chk) else {}
-    want = ([s['name'] for s in spec.get('structs') or []], [f['name'] for f in spec.get('fbs') or []],
+    want = ([s['name'] for s in spec.get('structs') or []],
+            [f['name'] for f in (spec.get('fbs') or []) + (spec.get('functions') or [])],
             [p['name'] for p in spec.get('programs') or []], [l['name'] for l in spec.get('labels') or []])
     have_pou = {n for n, _ in names.get('pous', [])}
     lab = ''.join(names.get('labels', []))
@@ -653,7 +750,8 @@ def add(project, spec, save_as=''):
     # an empty body compiles with 0 errors, so check in the saved project that every program body arrived
     empty = _empty_bodies(target, [q['name'] for q in spec.get('programs') or []
                                    if q.get('body') or q.get('chart') or q.get('steps') or q.get('blocks')])
-    res.update(target=target, missing=missing, empty_bodies=empty)
-    if missing or empty:
+    werr = [st for st in res.get('steps', []) if st.get('op') == 'ladder_write' and st.get('error')]
+    res.update(target=target, missing=missing, empty_bodies=empty, write_errors=werr)
+    if missing or empty or werr:
         res['ok'] = False
     return res
