@@ -47,18 +47,27 @@ def _db():
 
 
 @functools.lru_cache(maxsize=None)
-def _raw(name):
+def _raw(name, argc=None):
+    """operand data types of instruction `name`; with argc, the variant taking that many operands (EI / EI n)"""
     db = _db()
     if db is None:
         return None
-    r = db.execute('select i.Id, m.FooterMilCode from InstructionTable i join MilCodeTable m on m.InstructionId=i.Id '
-                   'where i.InstructionName=? and i.PouKindId=2 order by i.Id limit 1', (name,)).fetchone()
-    if not r:
+    rows = db.execute('select i.Id, m.FooterMilCode from InstructionTable i join MilCodeTable m on m.InstructionId=i.Id '
+                      'where i.InstructionName=? and i.PouKindId=2 order by i.Id', (name,)).fetchall()
+    if not rows:
         return None
-    iid, footer = r
-    args = {n: t for n, t in db.execute('select ArgumentNo, DataTypeId from ArgumentTable where InstructionId=?', (iid,))}
-    order = [int(x) for x in re.findall(r'#@N?(\d+)#', footer + '#')] or sorted(args)
-    return [args[k] for k in order if k in args]
+    variants = []
+    for iid, footer in rows:
+        # a no-operand instruction (EI, FEND, ...) carries one placeholder row ArgumentNo 0 / type 0
+        args = {n: t for n, t in db.execute('select ArgumentNo, DataTypeId from ArgumentTable where InstructionId=?', (iid,))
+                if (n, t) != (0, 0)}
+        order = [int(x) for x in re.findall(r'#@N?(\d+)#', footer + '#')] or sorted(args)
+        variants.append([args[k] for k in order if k in args])
+    if argc is not None:
+        for v in variants:
+            if len(v) == argc:
+                return v
+    return variants[0]
 
 
 CMPNAME = {'=': 'EQ', '<>': 'NE', '>': 'GT', '<': 'LT', '>=': 'GE', '<=': 'LE'}
@@ -98,7 +107,7 @@ def sig(op, argc=None):
             vts[-1] = wide
         return (ARITH[sym], op, 'p' if p else 'a', vts)
     name = mlib_name(op)
-    types = _raw(name)
+    types = _raw(name, argc)
     if types is None:
         return None
     vts = [VT.get(t, 'Aea') for t in types] or None

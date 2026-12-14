@@ -212,3 +212,72 @@ def module_set(root, file, table, label, value, x=1, y=1):
     c.close()
     if n != 1:
         raise ValueError(f'{table}.{label}[{x},{y}] matched {n} rows')
+
+
+# --- Program setting (execution type / fixed-scan interval per program) ------------------------------------
+# inside NID_ProgramSetting_List: fields  u16 1 | u16 0 | u16 program index | u16 field id | u32 length | value
+# field 1 = program name (UTF-16), 2 = execution type, 8 = fixed-scan interval (double, ms)
+EXEC_CODE = {'standby': 0, 'scan': 1, 'initial': 2, 'event': 3, 'fixed': 4}
+EXEC_NAME = {v: k for k, v in EXEC_CODE.items()}
+
+
+def _prog_fields(data):
+    """{program index: {field id: (offset of value, length)}} from a ProgramSetting file"""
+    out = {}
+    i = 0
+    while i + 12 <= len(data):
+        a, b, idx, fid, ln = struct.unpack_from('<HHHHI', data, i)
+        if a == 1 and b == 0 and 0 < fid < 0x2000 and ln <= 600 and i + 12 + ln <= len(data):
+            if fid == 1 and ln >= 4 and ln % 2 == 0 and data[i + 10 + ln:i + 12 + ln] == b'\0\0':
+                out.setdefault(idx, {})[1] = (i + 12, ln)
+                i += 12 + ln
+                continue
+            if idx in out:
+                out[idx].setdefault(fid, (i + 12, ln))
+                i += 12 + ln
+                continue
+        i += 2
+    return out
+
+
+def _progset_file(root):
+    names, rev = node_names()
+    for f in sorted(glob.glob(os.path.join(root, '*.w3pa'))):
+        try:
+            recs = parse(open(f, 'rb').read())
+        except ValueError:
+            continue
+        if any(r['nid'] == rev.get('NID_ProgramSetting_List') for r in recs):
+            return f
+    raise ValueError('no Program Setting parameter in this project')
+
+
+def program_settings(root):
+    f = _progset_file(root)
+    data = open(f, 'rb').read()
+    out = []
+    for idx, fl in sorted(_prog_fields(data).items()):
+        o, ln = fl[1]
+        name = data[o:o + ln].decode('utf-16le').rstrip('\0')
+        typ = struct.unpack_from('<H', data, fl[2][0])[0] if 2 in fl else None
+        iv = struct.unpack_from('<d', data, fl[8][0])[0] if 8 in fl and fl[8][1] == 8 else None
+        out.append(dict(name=name, execution=EXEC_NAME.get(typ, typ), interval_ms=iv, file=os.path.basename(f)))
+    return out
+
+
+def program_setting_set(root, program, execution=None, interval_ms=None):
+    f = _progset_file(root)
+    data = bytearray(open(f, 'rb').read())
+    for idx, fl in _prog_fields(bytes(data)).items():
+        o, ln = fl[1]
+        if data[o:o + ln].decode('utf-16le').rstrip('\0') != program:
+            continue
+        if execution is not None:
+            if execution not in EXEC_CODE:
+                raise ValueError(f'execution one of {list(EXEC_CODE)}')
+            struct.pack_into('<H', data, fl[2][0], EXEC_CODE[execution])
+        if interval_ms is not None:
+            struct.pack_into('<d', data, fl[8][0], float(interval_ms))
+        open(f, 'wb').write(bytes(data))
+        return os.path.basename(f)
+    raise ValueError(f'program {program!r} not in Program Setting (known: {[p["name"] for p in program_settings(root)]})')

@@ -407,6 +407,9 @@ def _interface(p):
             + _vars('inOutVars', p.get('inouts')) + _vars('localVars', p.get('locals')) + '</interface>')
 
 
+_EXEC = {'fixed': 'fixedScan', 'fixed_scan': 'fixedScan', 'none': 'noExecution'}
+
+
 def build_xml(spec, plc_type='R04'):
     structs, fbs, prgs, labels = (spec.get(k) or [] for k in ('structs', 'fbs', 'programs', 'labels'))
     dts = ''.join(f'<dataType name={quoteattr(s["name"])}><baseType><struct>'
@@ -443,7 +446,8 @@ def build_xml(spec, plc_type='R04'):
                 f'<addData><data name="{NS}pouInstancePosition" handleUnknown="implementation"><pouInstancePosition order="0" /></data>'
                 f'<data name="{NS}pouInstanceExecuteOrder" handleUnknown="implementation"><pouInstanceExecuteOrder order="1" /></data>'
                 f'</addData></pouInstance><addData><data name="{NS}resourceExecutionType" handleUnknown="implementation">'
-                f'<resourceExecutionType type={quoteattr(p.get("execution") or "scan")} /></data></addData></resource>')
+                f'<resourceExecutionType type={quoteattr(_EXEC.get(p.get("execution") or "scan", p.get("execution") or "scan"))}'
+                + (f' interval={quoteattr(str(p["interval"]))}' if p.get('interval') else '') + ' /></data></addData></resource>')
     # one globalVars block per class: plain, retain="true" (latch), constant="true"
     raw = spec.get('_global_raw') or {}
     if isinstance(raw, str):

@@ -238,6 +238,20 @@ def params_set(path: str, name: str, value: str, section: str = '') -> str:
 
 
 @mcp.tool()
+def program_settings(path: str, program: str = '', execution: str = '', interval_ms: float = 0) -> str:
+    """CPU parameter > Program Setting: list program files with execution type and fixed-scan interval, or change
+    one: program (file name as listed), execution scan | initial | fixed | standby | event, interval_ms (fixed scan).
+    Then gx3_save and gx3_rebuild. New programs get their type with gx3_add_objects (execution, interval)."""
+    p = P(path)
+    if program:
+        f = params.program_setting_set(p.dir, program, execution or None, interval_ms or None)
+        p.changed.add(f)
+    rows = params.program_settings(p.dir)
+    return '\n'.join(f"{r['name']}\t{r['execution']}" + (f"\t{r['interval_ms']} ms" if r['execution'] == 'fixed' else '')
+                     for r in rows) + ('\nNot saved yet: call gx3_save.' if program else '')
+
+
+@mcp.tool()
 def module_params(path: str, file: str = '', pattern: str = '') -> str:
     """Intelligent/IO module parameter DBs. No file: list modules. With file: rows (table, label, index, value)."""
     root = P(path).dir
