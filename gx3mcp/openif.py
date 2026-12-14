@@ -58,7 +58,9 @@ def _var(v):
     addr = f' address={quoteattr(v["address"])}' if v.get('address') else ''
     c = _comment(v.get('comment'))
     add = f'<addData>{c}</addData>' if c else ''
-    return f'<variable name={quoteattr(v["name"])}{addr}><type>{_type(v["type"])}</type>{add}</variable>'
+    init = (f'<initialValue><simpleValue value={quoteattr(str(v["init"]))} /></initialValue>'
+            if v.get('init') not in (None, '') else '')
+    return f'<variable name={quoteattr(v["name"])}{addr}><type>{_type(v["type"])}</type>{init}{add}</variable>'
 
 
 def _vars(tag, vs):
@@ -442,8 +444,17 @@ def build_xml(spec, plc_type='R04'):
                 f'<data name="{NS}pouInstanceExecuteOrder" handleUnknown="implementation"><pouInstanceExecuteOrder order="1" /></data>'
                 f'</addData></pouInstance><addData><data name="{NS}resourceExecutionType" handleUnknown="implementation">'
                 f'<resourceExecutionType type={quoteattr(p.get("execution") or "scan")} /></data></addData></resource>')
-    raw = spec.get('_global_raw') or ''
-    gv = (f'<globalVars name="Global">' + raw + ''.join(_var(v) for v in labels) + '</globalVars>') if labels or raw else ''
+    # one globalVars block per class: plain, retain="true" (latch), constant="true"
+    raw = spec.get('_global_raw') or {}
+    if isinstance(raw, str):
+        raw = {'': raw}
+    attr = lambda v: ' retain="true"' if v.get('retain') else ' constant="true"' if v.get('constant') else ''
+    blocks = dict(raw)
+    for v in labels:
+        blocks[attr(v)] = blocks.get(attr(v), '') + _var(v)
+    gv = ''.join(f'<globalVars name="Global"{a}>{x}</globalVars>' for a, x in sorted(blocks.items()) if x.strip() or a == '')
+    if not labels and not any(x.strip() for x in raw.values()) and '' not in raw:
+        gv = ''
     fold = ''.join(f'<folder name={quoteattr(n)} type="functionBlock" functionBlockType="subroutine" />' for n in folders)
     fold += ''.join(f'<folder name={quoteattr(n)} type="function" functionType="subroutine" />' for n in fun_folders)
     return ('<?xml version="1.0" encoding="utf-8"?>\n'
@@ -479,8 +490,12 @@ def python32():
 
 
 def _gx_pids():
-    r = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq GXW3.exe', '/FO', 'CSV', '/NH'], capture_output=True, text=True)
-    return {int(l.split('","')[1]) for l in r.stdout.splitlines() if l.startswith('"GXW3')}
+    """GX Works3 and GX Simulator3 processes"""
+    out = set()
+    for img in ('GXW3.exe', 'FSimRun3.exe', 'FSim3Dlg.exe'):
+        r = subprocess.run(['tasklist', '/FI', f'IMAGENAME eq {img}', '/FO', 'CSV', '/NH'], capture_output=True, text=True)
+        out |= {int(l.split('","')[1]) for l in r.stdout.splitlines() if l.lower().startswith('"' + img[:-4].lower())}
+    return out
 
 
 def run_job(project, ops, timeout=600, **extra):
@@ -512,7 +527,7 @@ def export_names(xml_path):
     return dict(pous=re.findall(r'<pou name="([^"]+)" pouType="(\w+)"', d),
                 structs=re.findall(r'<dataType name="([^"]+)"', d),
                 files=re.findall(r'<resource name="([^"]+)"', d) + re.findall(r'<folder name="([^"]+)"', d),
-                labels=re.findall(r'<globalVars name="[^"]*">(.*?)</globalVars>', d, re.S),
+                labels=re.findall(r'<globalVars name="[^"]*"[^>]*>(.*?)</globalVars>', d, re.S),
                 content={m.group(1): len(re.findall(r'<instruction |<block |<inVariable |<step ', m.group(2)))
                          + sum(len(t.strip()) for t in re.findall(r'<xhtml[^>]*>(.*?)</xhtml>', m.group(2), re.S))
                          for m in re.finditer(r'<pou name="([^"]+)"(.*?)</pou>', d, re.S)})
@@ -611,15 +626,16 @@ def add(project, spec, save_as=''):
             run_job(project, [{'op': 'export', 'xml': pre}])
             if os.path.exists(pre):
                 dx = open(pre, 'rb').read().decode('utf-16', 'ignore')
-                m = re.search(r'<globalVars name="Global"[^>]*>(.*?)</globalVars>', dx, re.S)
                 drop = {l['name'] for l in spec.get('labels') or []} | set(spec.get('remove_labels') or [])
-                # an exported variable's variableLineNumber addData makes GX skip it on import: strip it
-                keep = [re.sub(r'<addData>\s*<data name="[^"]*variableLineNumber".*?</addData>', '', v.group(0), flags=re.S)
-                        for v in re.finditer(r'<variable name="([^"]+)".*?</variable>', m.group(1), re.S)
-                        if v.group(1) not in drop] if m else []
-                spec['_global_raw'] = ''.join(keep)
-                if not spec.get('labels') and not keep:
-                    spec['_global_raw'] = ' '
+                raw = {'': ''}
+                for m in re.finditer(r'<globalVars name="Global"([^>]*)>(.*?)</globalVars>', dx, re.S):
+                    at = ' retain="true"' if 'retain="true"' in m.group(1) else ' constant="true"' if 'constant="true"' in m.group(1) else ''
+                    # an exported variable's variableLineNumber addData makes GX skip it on import: strip it
+                    keep = [re.sub(r'<addData>\s*<data name="[^"]*variableLineNumber".*?</addData>', '', v.group(0), flags=re.S)
+                            for v in re.finditer(r'<variable name="([^"]+)".*?</variable>', m.group(2), re.S)
+                            if v.group(1) not in drop]
+                    raw[at] = raw.get(at, '') + ''.join(keep)
+                spec['_global_raw'] = raw
         # GX Works3 imports FBD bodies only with import flags -1, and LD/SFC/FB bodies only with flags 1:
         # FBD programs go in a second import in the same session
         is_fbd = lambda q: (q.get('language') or '').upper() == 'FBD'

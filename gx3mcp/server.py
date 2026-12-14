@@ -278,7 +278,9 @@ def gx3_add_objects(path: str, spec: dict, save_as: str = '') -> str:
             fbs:[{name, language:'ST'|'LD', file:'FBFILE', inputs/outputs/inouts/locals:[{name,type,comment}], body}],
             programs:[{name, language:'ST'|'LD', file:<program file, default name>, execution:'scan'|'fixed'|..., locals, body}],
             functions:[{name, language:'ST'|'LD', file:'FUNFILE', return_type:'INT', inputs/outputs/locals, body}],
-            labels:[{name, type, comment, address:'D100'}], remove_labels:[names]}
+            labels:[{name, type, comment, address:'D100', init, retain:true | constant:true}], remove_labels:[names]}
+    FX5: its default latch ranges (e.g. D200 and up) take only retain labels: give retain:true there.
+    Locals/inputs also take init (initial value).
     Objects that already exist are replaced: give an existing FB/function with a new interface to edit it (its body
     must be given again). Global labels are merged into the existing list (same name = updated).
     An existing ladder program listed without a body keeps its rungs (to change only its locals).
@@ -461,6 +463,102 @@ def gx3_verify(path: str, other: str, report_dir: str = '') -> str:
         return 'FAILED: ' + json.dumps(r)
     files = [os.path.join(rep, f) for f in os.listdir(rep)] if os.path.isdir(rep) else []
     return f"{'IDENTICAL' if st[0]['identical'] else 'DIFFERENT'}; report: {files or rep}"
+
+
+_BIT_DEV = re.compile(r'(X|Y|M|L|B|F|SB|V|S|SM|TS|TC|CS|CC|STS|STC|LTS|LTC|LSTS|LSTC|LCS|LCC|DX|DY)[0-9A-F]+$', re.I)
+
+
+@mcp.tool()
+def gx3_sim_test(path: str, steps: list, settle: float = 20) -> str:
+    """Run the project in GX Simulator3 (offline, no PLC) and drive/check devices: GX Works3 starts the simulator,
+    writes the project to it and RUNs it; afterwards the simulator is stopped. Rebuild the project first.
+    steps, in order: {'set': {'X0': 1, 'D300': -5, 'D400:32': 70000}}   (bit 0/1, word, ':32' = double word)
+                     {'wait': 0.5}                                        (seconds)
+                     {'get': ['Y1', 'D100', 'D400:32']}
+                     {'expect': {'D100': 2, 'Y1': 1}}                     (get + compare; FAIL lines listed)
+    Global labels with an assigned device may be used by name. settle: seconds to let the simulator start."""
+    a = os.path.abspath(path)
+    lab = {}
+    try:
+        for r in P(a).labels.listing('global'):
+            if r.get('device'):
+                lab[r['name']] = r['device']
+    except Exception:
+        pass
+
+    def dev(n):
+        d, _, w = lab.get(n.split(':')[0], n.split(':')[0]).partition(':')
+        w = n.partition(':')[2] or w
+        kind = 'dwords' if w == '32' else 'bits' if _BIT_DEV.match(d) or '.' in d else 'words'
+        return d.upper(), kind
+
+    ops = [{'op': 'sim_start', 'mode': 0}, {'op': 'sleep', 's': settle}, {'op': 'plc_online'}]
+    plan = []
+    for stp in steps:
+        if 'wait' in stp:
+            ops.append({'op': 'sleep', 's': float(stp['wait'])})
+        elif 'set' in stp:
+            o = {'op': 'dev_set'}
+            for n, v in stp['set'].items():
+                d, k = dev(n)
+                v = int(v)
+                if k == 'dwords':      # as two words (low, high)
+                    m = re.match(r'([A-Z]+)(\d+)$', d)
+                    o.setdefault('words', []).extend([d, f'{m.group(1)}{int(m.group(2)) + 1}'])
+                    o.setdefault('word_values', []).extend([v & 0xffff, (v >> 16) & 0xffff])
+                else:
+                    o.setdefault(k, []).append(d)
+                    o.setdefault(k[:-1] + '_values', []).append(v)
+            ops.append(o)
+        else:
+            names = list(stp.get('get') or stp.get('expect') or [])
+            o = {'op': 'dev_get'}
+            for n in names:
+                d, k = dev(n)
+                if k == 'dwords':
+                    m = re.match(r'([A-Z]+)(\d+)$', d)
+                    o.setdefault('words', []).extend([d, f'{m.group(1)}{int(m.group(2)) + 1}'])
+                else:
+                    o.setdefault(k, []).append(d)
+            ops.append(o)
+            plan.append((len(ops) - 1, names, stp.get('expect')))
+    ops.append({'op': 'sim_stop'})
+    r = openif.run_job(a, ops)
+    st = r.get('steps') or []
+    if len(st) < len(ops) + 1:
+        return 'FAILED: ' + json.dumps(r)[:1500]
+    on = st[3]
+    out = [f"simulator: online={on.get('online')} simulation={on.get('simulation')} cpu={on.get('type')}"]
+    fails = 0
+    for i, s in enumerate(st[1:-1]):
+        if s['op'] in ('dev_set', 'dev_get') and s.get('rc') != '0x0':
+            out.append(f"step {i}: {s['op']} rc {s.get('rc')} (device not accepted)")
+            fails += 1
+        if s.get('errors'):
+            out.append(f"step {i}: not readable: {', '.join(s['errors'])}")
+    for idx, names, exp in plan:
+        s = st[idx + 1]
+        vals = {**s.get('bits', {}), **s.get('words', {})}
+
+        def val(n):
+            d, k = dev(n)
+            if k != 'dwords':
+                return vals.get(d)
+            m = re.match(r'([A-Z]+)(\d+)$', d)
+            lo, hi = vals.get(d), vals.get(f'{m.group(1)}{int(m.group(2)) + 1}')
+            if lo is None or hi is None:
+                return None
+            v = (lo & 0xffff) | ((hi & 0xffff) << 16)
+            return v - (1 << 32) if v >= 1 << 31 else v
+        got = {n: val(n) for n in names}
+        if exp:
+            bad = {n: (got[n], v) for n, v in exp.items() if got.get(n) != v}
+            fails += len(bad)
+            out.append(('FAIL ' + ', '.join(f'{n}={g} (expected {v})' for n, (g, v) in bad.items())) if bad else f'OK {got}')
+        else:
+            out.append(f'{got}')
+    out.insert(0, 'PASS' if not fails else f'{fails} FAILED')
+    return '\n'.join(out)
 
 
 @mcp.tool()
