@@ -562,6 +562,30 @@ def gx3_sim_test(path: str, steps: list, settle: float = 20) -> str:
 
 
 @mcp.tool()
+def gx3_pou_read(path: str, pou: str, kind: str = 'program') -> str:
+    """Read a program / FB / function as GX Works3 exports it (~30 s), in a form you can edit and give back to
+    gx3_add_objects (which then replaces the POU):
+    SFC -> steps with their action IL and 'S1 --[LD X1]--> S2' links (selection / parallel split / parallel join);
+    FBD -> blocks:[{id, type, instance, in:{pin: value | '@id.pin'}, out:{pin: device}}]; ST -> text.
+    Ladder bodies read faster with ladder_read. kind: program | fb | function."""
+    from . import pouxml
+    a = os.path.abspath(path)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='gx3pou_') as d:
+        x = os.path.join(d, 'pou.xml')
+        r = openif.run_job(a, [{'op': 'export_object', 'name': pou, 'type': KINDS[kind], 'xml': x}])
+        if not os.path.exists(x):
+            return 'FAILED: ' + json.dumps(r)
+        raw = open(x, 'rb').read()
+        txt = raw.decode('utf-16') if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else raw.decode('utf-8-sig')
+        txt = re.sub(r'encoding="[^"]*"', 'encoding="utf-8"', txt, count=1)
+    lang, v = pouxml.read(txt, pou)
+    if lang == 'FBD':
+        return f'{pou}: FBD\n' + json.dumps({'name': pou, 'language': 'FBD', 'blocks': v}, ensure_ascii=False, indent=1)
+    return f'{pou}: {lang}\n' + '\n'.join(v)
+
+
+@mcp.tool()
 def gx3_export_xml(path: str, xml_path: str) -> str:
     """Export the whole project as PLCopen XML through GX Works3 (OpenIF): POUs, FBs, structs, labels, comments."""
     r = openif.run_job(os.path.abspath(path), [{'op': 'export', 'xml': os.path.abspath(xml_path)}])
