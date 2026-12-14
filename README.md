@@ -31,9 +31,12 @@ python -m venv .venv
 claude mcp add gx3 --scope user -- <full path>\gx3-mcp\.venv\Scripts\gx3-mcp.exe
 ```
 
-`gx3_add_objects` / `gx3_rebuild` / `gx3_export_xml` drive GX Works3's 32-bit COM interface and need a
-32-bit Python (no packages): `uv python install cpython-3.12-windows-x86` (found automatically) or set
-`GX3MCP_PY32` to its python.exe.
+Tools that drive GX Works3's 32-bit COM interface (OpenIF) need GX Works3 installed and a 32-bit Python
+(no packages): `uv python install cpython-3.12-windows-x86` (found automatically) or set `GX3MCP_PY32` to its
+python.exe. These are: `gx3_add_objects`, `gx3_rebuild`, `gx3_export_xml`, `gx3_new_project`, `gx3_plc_types`,
+`gx3_change_cpu`, `gx3_objects`, `gx3_object_edit`, `gx3_pou_read`, `gx3_block_password`, `gx3_verify`,
+`gx3_login` and `gx3_sim_test` (also needs GX Simulator3). All other tools edit the .gx3 file directly and need
+only the normal Python install.
 
 Check with `/mcp` in Claude Code: `gx3` should be connected. To allow online writes / RUN-STOP add
 `-e GX3MCP_ALLOW_PLC_WRITE=1` after `--scope user`.
