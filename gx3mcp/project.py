@@ -51,6 +51,19 @@ class Project:
     def f(self, name):
         return os.path.join(self.dir, name)
 
+    def add_file(self, name, src=None):
+        """add a new file to the archive (copied from src, a file name in the project, or empty)"""
+        if any(i.filename == name for i in self.infos):
+            raise ProjectError(f'{name} already exists')
+        if src:
+            shutil.copy(self.f(src), self.f(name))
+        else:
+            open(self.f(name), 'wb').close()
+        zi = zipfile.ZipInfo(name, time.localtime()[:6])
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        self.infos.append(zi)
+        self.changed.add(name)
+
     def db(self, name, write=False):
         if write:
             self.changed.add(name)
@@ -180,11 +193,15 @@ class Project:
             raise ProjectError(f"{p['name']} is {p['lang']}, not ladder")
         c = sqlite3.connect(self.f(p['db']))
         rows = c.execute('select id, pos, blocktype, data, rowsize from LadderBlocks order by pos').fetchall()
+        try:
+            ist = dict(c.execute('select id, data from IstBlocks'))
+        except sqlite3.Error:
+            ist = {}
         c.close()
         out = []
         for rid, pos, bt, data, rs in rows:
             try:
-                il = ld_to_il(data, self.labels)
+                il = ld_to_il(data, self.labels, ist)
             except Unsupported as e:
                 il = [f'#UNSUPPORTED {e}']
             except Exception as e:
@@ -201,10 +218,13 @@ class Project:
         loc = (self.table_with(local_names, local_kind) if local_names else ()) or self.local_tables(p)
         enc = []
         mil_ok = True
+        ist_new = []
         for il in rungs:
             if il == ['END']:
                 continue
-            data, bt, rs = ilcore.to_ld(il, self.labels, loc)
+            data, bt, rs = ilcore.to_ld(il, self.labels, loc, ist_new)
+            if ist_new:     # GX Works3 keeps inline ST state in the encrypted _Project.txc: import instead
+                raise ProjectError('INLINE_ST rungs can only be written with gx3_add_objects')
             try:
                 mil = ilcore.to_mil(il, self.labels, loc)
             except ilcore.NoMil:
@@ -218,6 +238,7 @@ class Project:
         end_pos = end[0][1] if end else 1000000.0
         if mode == 'replace':
             for r in body:
+                _drop_ist(ld, r[0])
                 ld.execute('delete from LadderBlocks where id=?', (r[0],))
                 mi.execute('delete from MIL where id=?', (r[0],))
             lo, hi = 0.0, end_pos
@@ -229,6 +250,7 @@ class Project:
             if mode == 'overwrite':
                 n = count if count is not None else len(enc)
                 for r in body[at:at + n]:
+                    _drop_ist(ld, r[0])
                     ld.execute('delete from LadderBlocks where id=?', (r[0],))
                     mi.execute('delete from MIL where id=?', (r[0],))
                 rest = body[:at] + body[at + n:]
@@ -266,6 +288,7 @@ class Project:
         body = [r for r in ld.execute('select id, pos, blocktype from LadderBlocks order by pos') if r[2] != 5]
         gone = body[start:start + count]
         for r in gone:
+            _drop_ist(ld, r[0])
             ld.execute('delete from LadderBlocks where id=?', (r[0],))
             mi.execute('delete from MIL where id=?', (r[0],))
         for c in (ld, mi):
@@ -350,3 +373,12 @@ class Project:
             raise ProjectError(f'{out} is locked (open in GX Works3?). Close it or save to another path.')
         self.changed.clear()
         return out, backup
+
+
+def _drop_ist(ld, rung_id):
+    """delete the inline ST texts used by a ladder rung that is being removed"""
+    from .lddecode import ist_id
+    row = ld.execute('select data from LadderBlocks where id=?', (rung_id,)).fetchone()
+    if row:
+        for tok in re.findall(r'\.I\+ST[0-9a-f]{32}', row[0]):
+            ld.execute('delete from IstBlocks where id=?', (ist_id(tok),))

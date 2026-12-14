@@ -71,8 +71,38 @@ _CI = ('<addData><data name="connectionInformation" handleUnknown="preserve"><co
        'useUserConnector="false" invisible="false" wasExplicitFeedback="false" /></data></addData>')
 
 
-def _mld(text):
+def _ist_blocks(text, end=True):
+    """'INLINE_ST { st }' in IL -> STBn instruction + the <STBn> text </STBn> blocks GX Works3 keeps after END"""
+    out, blocks, src = [], [], (text or '').replace('\r', '').split('\n')
+    i = 0
+    while i < len(src):
+        line = src[i]
+        if line.strip().startswith('INLINE_ST'):
+            buf, depth = [line], line.count('{') - line.count('}')
+            while depth > 0 and i + 1 < len(src):
+                i += 1
+                buf.append(src[i])
+                depth += src[i].count('{') - src[i].count('}')
+            body = '\n'.join(buf).strip()
+            body = body[body.index('{') + 1:body.rindex('}')]
+            n = len(blocks) + 1
+            out.append(f'STB{n}')
+            blocks.append([f'<STB{n}>'] + [l.rstrip() for l in body.strip('\n').split('\n') if l.strip()] + [f'</STB{n}>'])
+        else:
+            out.append(line)
+        i += 1
+    if not blocks:
+        return text, []
+    lines = [l.strip() for l in out]
+    if end and 'END' not in lines:
+        lines.append('END')
+    return '\n'.join(lines), [l for b in blocks for l in b]
+
+
+def _mld(text, end=True):
+    text, ist = _ist_blocks(text, end)
     lines = [l.strip() for l in (text or '').splitlines() if l.strip() and not l.strip().startswith('#')]
+    lines += [l.strip() for l in ist]
     ins = ''.join(f'<instruction step="{i}" content={quoteattr(l)} />' for i, l in enumerate(lines))
     return f'<LD /><addData><data name="{NS}bodyMLD" handleUnknown="implementation"><bodyMLD>{ins}</bodyMLD></data></addData>'
 
@@ -389,12 +419,12 @@ def _fbd(p):
     return f'<body WorksheetName="ProgramBody"><LD>{"".join(out)}</LD></body>'
 
 
-def _body(p):
+def _body(p, end=True):
     lang = (p.get('language') or 'ST').upper()
     if lang == 'ST':
         return f'<body><ST><xhtml xmlns="http://www.w3.org/1999/xhtml">{escape(p.get("body", ""))}</xhtml></ST></body>'
     if lang in ('LD', 'LADDER', 'IL'):
-        return f'<body>{_mld(p.get("body", ""))}</body>'
+        return f'<body>{_mld(p.get("body", ""), end)}</body>'
     if lang == 'SFC':
         return _sfc(p)
     if lang in ('FBD', 'FBD/LD'):
@@ -419,7 +449,7 @@ def build_xml(spec, plc_type='R04'):
     for f in fbs:
         folder = f.get('file') or 'FBFILE'
         folders.append(folder) if folder not in folders else None
-        pous += (f'<pou name={quoteattr(f["name"])} pouType="functionBlock">{_interface(f)}{_body(f)}<addData>'
+        pous += (f'<pou name={quoteattr(f["name"])} pouType="functionBlock">{_interface(f)}{_body(f, False)}<addData>'
                  f'<data name="{NS}pouProperties" handleUnknown="implementation"><pouProperties isEnEno="false" isMcMcr="false" /></data>'
                  f'<data name="{NS}pouFolder" handleUnknown="implementation"><pouFolder name={quoteattr(folder)} /></data>'
                  f'</addData></pou>')
@@ -429,7 +459,7 @@ def build_xml(spec, plc_type='R04'):
         fun_folders.append(folder) if folder not in fun_folders else None
         rt = f'<returnType>{_type(f.get("return_type") or "INT")}</returnType>'
         itf = _interface(f).replace('<interface>', '<interface>' + rt, 1)
-        pous += (f'<pou name={quoteattr(f["name"])} pouType="function">{itf}{_body(f)}<addData>'
+        pous += (f'<pou name={quoteattr(f["name"])} pouType="function">{itf}{_body(f, False)}<addData>'
                  f'<data name="{NS}pouProperties" handleUnknown="implementation"><pouProperties isEnEno="{"true" if f.get("en_eno") else "false"}" isMcMcr="false" /></data>'
                  f'<data name="{NS}pouFolder" handleUnknown="implementation"><pouFolder name={quoteattr(folder)} /></data>'
                  f'</addData></pou>')
@@ -680,8 +710,16 @@ def add(project, spec, save_as=''):
         # GX Works3 imports FBD bodies only with import flags -1, and LD/SFC/FB bodies only with flags 1:
         # FBD programs go in a second import in the same session
         is_fbd = lambda q: (q.get('language') or '').upper() == 'FBD'
-        is_ld = lambda q: (q.get('language') or 'LD').upper() in ('LD', 'LADDER') and (q.get('body') or '').strip()
+        # a ladder program with an inline ST box is imported whole: GX Works3 compiles the box on import, and
+        # an inline ST box cannot be written into the project files (its state lives in the encrypted _Project.txc)
+        has_ist = lambda q: re.search(r'^\s*INLINE_ST\b', q.get('body') or '', re.M)
+        is_ld = lambda q: ((q.get('language') or 'LD').upper() in ('LD', 'LADDER') and (q.get('body') or '').strip()
+                           and not has_ist(q))
         prgs = spec.get('programs') or []
+        for q in prgs:
+            if has_ist(q) and re.search(r'^\s*FBCALL\b', q.get('body') or '', re.M | re.I):
+                raise ValueError(f"{q['name']}: a program cannot have both FBCALL and INLINE_ST rungs; "
+                                 "call the FB inside the inline ST instead (inst(pin := x);)")
         fbd = [q for q in prgs if is_fbd(q)]
         # GX Works3 leaves a ladder PROGRAM body empty on import (FB bodies and SFC actions do arrive), so
         # each ladder program is imported on its own and saved: the body file that appears is that program's,
@@ -693,6 +731,8 @@ def add(project, spec, save_as=''):
         mfb = {}
         fbs = []
         for q in spec.get('fbs') or []:
+            if has_call(q) and has_ist(q):
+                raise ValueError(f"{q['name']}: an FB body cannot have both FBCALL and INLINE_ST")
             if has_call(q):
                 mfb[q['name']] = (31000 + len(mfb), q)
                 q = dict(q, body=f'LD SM400\nMOV K{mfb[q["name"]][0]} D0')

@@ -221,6 +221,9 @@ EXEC_CODE = {'standby': 0, 'scan': 1, 'initial': 2, 'event': 3, 'fixed': 4}
 EXEC_NAME = {v: k for k, v in EXEC_CODE.items()}
 
 
+UNIT_MS, UNIT_S = 5, 9      # Program Setting field 9: unit of the fixed-scan interval (field 8)
+
+
 def _prog_fields(data):
     """{program index: {field id: (offset of value, length)}} from a ProgramSetting file"""
     out = {}
@@ -261,6 +264,9 @@ def program_settings(root):
         name = data[o:o + ln].decode('utf-16le').rstrip('\0')
         typ = struct.unpack_from('<H', data, fl[2][0])[0] if 2 in fl else None
         iv = struct.unpack_from('<d', data, fl[8][0])[0] if 8 in fl and fl[8][1] == 8 else None
+        unit = struct.unpack_from('<H', data, fl[9][0])[0] if 9 in fl and fl[9][1] == 2 else None
+        if iv is not None and unit == UNIT_S:
+            iv *= 1000.0
         out.append(dict(name=name, execution=EXEC_NAME.get(typ, typ), interval_ms=iv, file=os.path.basename(f)))
     return out
 
@@ -277,7 +283,12 @@ def program_setting_set(root, program, execution=None, interval_ms=None):
                 raise ValueError(f'execution one of {list(EXEC_CODE)}')
             struct.pack_into('<H', data, fl[2][0], EXEC_CODE[execution])
         if interval_ms is not None:
-            struct.pack_into('<d', data, fl[8][0], float(interval_ms))
+            iv = float(interval_ms)
+            if not 0.5 <= iv <= 60000 or (iv * 2) % 1:
+                raise ValueError('fixed-scan interval: 0.5 to 60000 ms in 0.5 ms steps')
+            struct.pack_into('<d', data, fl[8][0], iv)
+            if 9 in fl:      # unit field: always ms (GX's default unit is s)
+                struct.pack_into('<H', data, fl[9][0], UNIT_MS)
         open(f, 'wb').write(bytes(data))
         return os.path.basename(f)
     raise ValueError(f'program {program!r} not in Program Setting (known: {[p["name"] for p in program_settings(root)]})')

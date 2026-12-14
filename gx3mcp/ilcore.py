@@ -39,6 +39,7 @@ class Emitter:
     """Collects '#' tokens in order of appearance."""
     def __init__(self):
         self.toks = []
+        self.ist = []
 
     def t(self, tok):
         self.toks.append(tok)
@@ -104,6 +105,10 @@ SERIES_OP = {'INV', 'MEP', 'MEF'}
 
 
 def split(ins):
+    m = re.fullmatch(r'\s*INLINE_ST\s*\{(.*)\}\s*', ins, re.S)
+    if m:        # inline ST box: the ST text is one argument
+        t = m.group(1)
+        return 'INLINE_ST', [t.strip('\n') if '\n' in t.strip() else t.strip()]
     p = re.findall(r'"[^"]*"|\S+', ins)
     return p[0], p[1:]
 
@@ -145,7 +150,7 @@ class Par(Node):
 class Out:
     def __init__(self, op, args):
         self.op, self.args = op, args
-        if op == 'OUT' and len(args) == 1:
+        if (op == 'OUT' and len(args) == 1) or op == 'INLINE_ST':
             self.w = 1
         else:
             self.w = 1 + len(args)
@@ -280,6 +285,8 @@ def to_mil(il, labels=None, local_tables=()):
     parts = []
     for ins in il:
         op, args = split(ins)
+        if op == 'INLINE_ST':
+            raise NoMil('inline ST')     # GX Works3 compiles the box on Rebuild All
         if is_contact(op):
             parts.append(mil_contact(em, op, args))
         elif op in ('ORB', 'ANB', 'MPS', 'MRD', 'MPP'):
@@ -378,6 +385,10 @@ def ld_elem(em, kind, n, c, r):
         return 'e{s=ce{op=ct{op=%s:ct=%s%s}:args=[%s]}:pos=%d,%d}' % (tok, ct, asl(['Abl']), dev(em, n.args[0]), c, r)
     # coil
     op, args = n.op, n.args
+    if op == 'INLINE_ST':
+        g = uuid.uuid4()
+        em.ist.append(('_guid/' + str(g), args[0]))
+        return 'e{s=ist{st=%s:t=%s:dim=1x1}:pos=%d,%d}' % (em.t('.I+ST' + g.hex), em.t(''), c, r)
     if op == 'OUT':
         tok = em.t('c' if len(args) == 1 else 'OUT__16')
         vts = ['Abl'] if len(args) == 1 else ['Abl', 'A16']
@@ -389,8 +400,8 @@ def ld_elem(em, kind, n, c, r):
     return 'e{s=ce{op=cl{op=%s:ct=%s%s}:args=[%s]}:pos=%d,%d}' % (tok, ct, asl(vts), ':'.join(dev(em, a, v) for a, v in zip(args, vts)), c, r)
 
 
-def to_ld(il, labels=None, local_tables=()):
-    """returns (data, blocktype, rowsize)"""
+def to_ld(il, labels=None, local_tables=(), ist_out=None):
+    """returns (data, blocktype, rowsize); inline ST boxes are appended to ist_out as (block id, ST text)"""
     if il[0].startswith('//'):
         em = Emitter()
         em.toks = [' ' + il[0][2:].strip()]
@@ -404,7 +415,13 @@ def to_ld(il, labels=None, local_tables=()):
             raise ValueError('FBCALL must be a rung of its own')
         body, h = fbcall(em, il[0], labels, local_tables)
         return em.finish(body), 4, h
+    em.ist = []
     fg, h = _fg(em, il)
+    if em.ist:
+        if ist_out is None:
+            raise ValueError('inline ST needs ist_out')
+        ist_out.extend(em.ist)
+        h = max(h, 2)
     return em.finish('cb{%s}' % fg), 0, h
 
 

@@ -74,7 +74,7 @@ def coil_text(op, args, labels):
     return nm, a
 
 
-def ld_to_il(data, labels=None):
+def ld_to_il(data, labels=None, ist=None):
     toks, body = decode(data)
     t = P(body, toks).val()
     kind = t['_']
@@ -86,7 +86,7 @@ def ld_to_il(data, labels=None):
         return [fbcall_text(t, labels)]
     if kind != 'cb':
         raise Unsupported(f'block {kind}')
-    return fg_to_il(t['fg'], labels)
+    return fg_to_il(t['fg'], labels, ist)
 
 
 def fbcall_text(t, labels):
@@ -114,7 +114,13 @@ def fbcall_text(t, labels):
     return ' '.join(parts)
 
 
-def fg_to_il(fg, labels):
+def ist_id(tok):
+    """'.I+ST<32 hex>' (inline ST box reference) -> IstBlocks id"""
+    h = tok[5:]
+    return '_guid/%s-%s-%s-%s-%s' % (h[:8], h[8:12], h[12:16], h[16:20], h[20:32])
+
+
+def fg_to_il(fg, labels, ist=None):
     uf = UF()
     edges, outs = [], []
     maxr = 0
@@ -124,6 +130,12 @@ def fg_to_il(fg, labels):
         maxr = max(maxr, r)
         if s == '-':
             edges.append(((c, r), (c + 1, r), None))
+            continue
+        if isinstance(s, dict) and s['_'] == 'ist':
+            txt = (ist or {}).get(ist_id(s.get('st', '')))
+            if txt is None:
+                raise Unsupported('inline ST box (text not found)')
+            outs.append(((c, r), ('INLINE_ST', ['{\n%s\n}' % txt])))
             continue
         if not isinstance(s, dict) or s['_'] != 'ce':
             raise Unsupported(f'element {s if isinstance(s, str) else s.get("_")}')

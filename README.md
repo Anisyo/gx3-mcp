@@ -62,6 +62,7 @@ Close the project in GX Works3 before editing it with the MCP.
 | Block password, verify two projects | `gx3_block_password`, `gx3_verify` |
 | Test logic offline in GX Simulator3 (set inputs, wait, expect outputs/registers) | `gx3_sim_test` |
 | Program setting (execution type, fixed-scan interval) | `program_settings` |
+| Inline ST boxes in ladder (read; write via add_objects) | `ladder_read`, `gx3_add_objects` with `INLINE_ST { ... }` |
 | Read SFC / FBD / ST back in an editable form | `gx3_pou_read` |
 | Safety CPU projects (user authentication) | `gx3_new_project user/password`, `gx3_login` |
 | System configuration | `module_config`, `module_config_set` (main base / power supply) |
@@ -99,6 +100,9 @@ Online writes and RUN/STOP are refused unless the server runs with `GX3MCP_ALLOW
 - FBCALL works in program and FB ladder bodies, nested FB instances and TIMER locals included.
 - FX5: default latch ranges (D200 and up) take only retain labels (`retain: true`). SFC on FX5 still compiles with
   1 error (also for GX Works3's own new SFC project) — open.
+- Inline ST boxes are compiled by GX Works3 on import (their state is kept in the encrypted _Project.txc), so
+  they are written with gx3_add_objects (whole program / FB), not ladder_write.
+- FX5 SFC programs need CPU parameter "SFC program: Use" (params_set NID_SFCSetting_ProgramAvailability 1).
 - Safety CPU projects are encrypted archives: only the GX Works3-driven tools work on them (add_objects with ST /
   SFC / FBD, objects, rebuild, simulator); file-level tools (ladder_write, params) cannot open them.
 - `gx3_sim_test` starts GX Simulator3 through GX Works3 (its small simulator window appears while it runs), writes and

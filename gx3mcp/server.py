@@ -34,7 +34,18 @@ def _rungs(text):
     A line starting with '//' is a statement (rung comment) rung of its own; '//' after an instruction is
     a plain comment and is dropped."""
     out, cur = [], []
-    for line in text.replace('\r', '').split('\n'):
+    lines = iter(text.replace('\r', '').split('\n'))
+    for line in lines:
+        if line.strip().startswith('INLINE_ST'):      # inline ST box: keep the ST text verbatim up to its '}'
+            buf, depth = [line], line.count('{') - line.count('}')
+            while depth > 0:
+                nxt = next(lines, None)
+                if nxt is None:
+                    raise ValueError("INLINE_ST { ... } is not closed with '}'")
+                buf.append(nxt)
+                depth += nxt.count('{') - nxt.count('}')
+            cur.append('\n'.join(buf).strip())
+            continue
         if line.strip().startswith('//'):
             if cur:
                 out.append(cur)
@@ -119,9 +130,20 @@ def ladder_write(path: str, pou: str, il: str, mode: str = 'append', at: int = -
       BOOL pins are wired through ladder (xEn:=X0 becomes contact X0 -> pin); a network can be given as
       pin:={LD X1; AND X2} or pin=>{LD meter1.xDone; OUT M0}. The instance must be a label of the FB type and the
       project must have been rebuilt once since the instance was declared (labels get memory on Rebuild).
+    Inline ST box (ladder_read shows it; to write one use gx3_add_objects, which imports through GX Works3):
+      INLINE_ST { ...ST statements, may span lines... }, e.g.
+      LD X0
+      INLINE_ST {
+        D600 := D600 + 1;
+        IF D600 > 1000 THEN D600 := 0; END_IF;
+      }
     mode: append (before END) | replace (whole POU) | insert (before rung `at`) | overwrite (rungs at..at+count-1)."""
     p = P(path)
     rungs = _rungs(il)
+    if any(x.startswith('INLINE_ST') for r in rungs for x in r):
+        raise ProjectError('inline ST boxes are compiled by GX Works3 on import: write the whole program (or FB) with '
+                           'gx3_add_objects (same IL, INLINE_ST { ... } rungs; an existing program is replaced). '
+                           'Read the current rungs first with ladder_read.')
     n, note = p.ld_write(pou, rungs, mode, None if at < 0 else at, None if count < 0 else count)
     return f'{n} rungs written to {pou} ({mode}){note}. Not saved yet: call gx3_save.'
 
@@ -311,7 +333,9 @@ def gx3_add_objects(path: str, spec: dict, save_as: str = '') -> str:
       any GX Works3 instruction (MOV: EN s/ENO d), IEC function (ADD: IN1 IN2 -> return '@id') or FB (TON: IN PT/Q ET,
       instance becomes a local label). Pins are checked against GX Works3's libraries; EN defaults to SM400.
     Types: BOOL INT DINT WORD DWORD REAL LREAL TIME STRING(n) TIMER COUNTER, 'INT[0..9]', struct or FB names.
-    Default writes in place after a .bak.gx3 copy; give save_as for a new file (recommended)."""
+    Default writes in place after a .bak.gx3 copy; give save_as for a new file (recommended).
+    Ladder bodies may contain inline ST boxes as a rung output: LD X0 / INLINE_ST { D0 := D0 + 1; } (multi-line OK);
+    GX Works3 compiles them on import (giving an existing program replaces it: read it first with ladder_read)."""
     src = os.path.abspath(path)
     k = os.path.normcase(src)
     if k in OPEN and OPEN[k].changed:
