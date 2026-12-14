@@ -60,8 +60,12 @@ class Project:
     def call(self, idx, argtypes, *args):
         return ctypes.WINFUNCTYPE(HR, c_void_p, *argtypes)(self.vt[idx])(self.p, *args)
 
-    def open(self, path, timeout, ui):
+    def open(self, path, timeout, ui, user='', password=''):
         ro, rc = c_long(), c_long()
+        if user:      # projects with user authentication (safety CPU)
+            self.call(32, [c_void_p, c_ushort, c_long, c_void_p, c_void_p, POINTER(CallID), POINTER(c_long), POINTER(c_long)],
+                      bstr(path), timeout, ui, bstr(user), bstr(password), byref(self.cid), byref(ro), byref(rc))
+            return rc
         self.call(OPEN, [c_void_p, c_ushort, c_long, POINTER(CallID), POINTER(c_long), POINTER(c_long)],
                   bstr(path), timeout, ui, byref(self.cid), byref(ro), byref(rc))
         return rc
@@ -336,13 +340,21 @@ def run(job):
     if 'create' in job:
         c = job['create']
         rc = c_long()
-        pr.call(CREATE, [c_void_p, c_void_p, c_long, c_ulong, c_ulong, c_ulong, c_ushort, c_long, POINTER(CallID),
-                         POINTER(c_long)], bstr(job['project']), bstr(c.get('title', '')), int(c.get('save_type', 1)), int(c['series']),
-                int(c['type']), int(c.get('language', 0)), int(job.get('timeout', 120)), int(job.get('ui', 2)),
-                byref(pr.cid), byref(rc))
+        if job.get('user'):
+            pr.call(31, [c_void_p, c_void_p, c_long, c_ulong, c_ulong, c_ulong, c_ushort, c_long, c_void_p, c_void_p,
+                         POINTER(CallID), POINTER(c_long)], bstr(job['project']), bstr(c.get('title', '')),
+                    int(c.get('save_type', 1)), int(c['series']), int(c['type']), int(c.get('language', 0)),
+                    int(job.get('timeout', 120)), int(job.get('ui', 2)), bstr(job['user']), bstr(job.get('password', '')),
+                    byref(pr.cid), byref(rc))
+        else:
+            pr.call(CREATE, [c_void_p, c_void_p, c_long, c_ulong, c_ulong, c_ulong, c_ushort, c_long, POINTER(CallID),
+                             POINTER(c_long)], bstr(job['project']), bstr(c.get('title', '')), int(c.get('save_type', 1)), int(c['series']),
+                    int(c['type']), int(c.get('language', 0)), int(job.get('timeout', 120)), int(job.get('ui', 2)),
+                    byref(pr.cid), byref(rc))
         out['steps'].append({'op': 'create', 'rc': rc_hex(rc)})
     else:
-        rc = pr.open(job['project'], int(job.get('timeout', 120)), int(job.get('ui', 2)))
+        rc = pr.open(job['project'], int(job.get('timeout', 120)), int(job.get('ui', 2)), job.get('user', ''),
+                     job.get('password', ''))
         out['steps'].append({'op': 'open', 'rc': rc_hex(rc)})
     if rc.value:
         out['ok'] = False

@@ -369,15 +369,31 @@ def _plc_codes(name):
 
 
 @mcp.tool()
-def gx3_new_project(path: str, cpu: str = 'R04', language: str = 'LD', title: str = '') -> str:
+def gx3_login(path: str, user: str, password: str) -> str:
+    """Remember the user/password of a project with user authentication (safety CPU projects): every tool that
+    runs GX Works3 on that file then opens it with them (kept in memory for this session only)."""
+    openif.CREDS[os.path.normcase(os.path.abspath(path))] = (user, password)
+    r = openif.run_job(os.path.abspath(path), [])
+    st = (r.get('steps') or [{}])[0]
+    return 'OK' if st.get('rc') == '0x0' else f"FAILED to open ({st.get('rc')}): wrong user/password?"
+
+
+@mcp.tool()
+def gx3_new_project(path: str, cpu: str = 'R04', language: str = 'LD', title: str = '', user: str = '',
+                    password: str = '') -> str:
     """Create a new, empty GX Works3 project (.gx3) through GX Works3 (hidden, ~30 s).
     cpu: R00..R120, R04EN, R08P/PSF/SF (process/safety), RJ72GF15-T2, L04H/L08H/L16H, FX5U/FX5UJ/FX5S, R16NC
-    (exact list from GX Works3: call gx3_plc_types). language of the first program: LD, ST, SFC, FBD."""
+    (exact list from GX Works3: call gx3_plc_types). language of the first program: LD, ST, SFC, FBD.
+    Safety CPUs (..SF / ..PSF) need user + password (project user authentication); later calls use them too."""
     dst = os.path.abspath(path)
     if os.path.exists(dst):
         raise ProjectError(f'{path} exists')
     sid, tid, sn = _plc_codes(cpu)
     lang = {'LD': 1, 'LADDER': 1, 'ST': 2, 'SFC': 3, 'FBD': 4, 'FBD/LD': 4}[language.upper()]
+    if 'SF' in cpu.upper() and not user:
+        raise ProjectError('safety CPU projects need user authentication: give user and password')
+    if user:
+        openif.CREDS[os.path.normcase(dst)] = (user, password)
     r = openif.run_job(dst, [{'op': 'save'}], create={'series': sid, 'type': tid, 'language': lang, 'title': title,
                                                      'save_type': 1})
     ok = r.get('ok') and os.path.exists(dst)

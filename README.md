@@ -61,6 +61,9 @@ Close the project in GX Works3 before editing it with the MCP.
 | Project objects: list, delete, rename | `gx3_objects`, `gx3_object_edit` (program, FB, function, struct, global label list, FB/FUN file) |
 | Block password, verify two projects | `gx3_block_password`, `gx3_verify` |
 | Test logic offline in GX Simulator3 (set inputs, wait, expect outputs/registers) | `gx3_sim_test` |
+| Program setting (execution type, fixed-scan interval) | `program_settings` |
+| Read SFC / FBD / ST back in an editable form | `gx3_pou_read` |
+| Safety CPU projects (user authentication) | `gx3_new_project user/password`, `gx3_login` |
 | System configuration | `module_config`, `module_config_set` (main base / power supply) |
 | Online (SLMP) | `plc_info`, `plc_read`, `plc_write`, `plc_run_stop` |
 
@@ -96,6 +99,8 @@ Online writes and RUN/STOP are refused unless the server runs with `GX3MCP_ALLOW
 - FBCALL works in program and FB ladder bodies, nested FB instances and TIMER locals included.
 - FX5: default latch ranges (D200 and up) take only retain labels (`retain: true`). SFC on FX5 still compiles with
   1 error (also for GX Works3's own new SFC project) — open.
+- Safety CPU projects are encrypted archives: only the GX Works3-driven tools work on them (add_objects with ST /
+  SFC / FBD, objects, rebuild, simulator); file-level tools (ladder_write, params) cannot open them.
 - `gx3_sim_test` starts GX Simulator3 through GX Works3 (its small simulator window appears while it runs), writes and
   RUNs the project, sets/reads devices, then stops it. No real PLC is touched.
 - External Device Configuration: after an edit, the drawn layout is reset and GX Works3 redraws

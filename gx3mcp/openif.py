@@ -502,10 +502,30 @@ def _gx_pids():
     return out
 
 
+_PLC_NAMES = {}
+
+
+def plc_name(project):
+    """CPU model name of a project as GX Works3 reports it (e.g. R08SF)"""
+    if not _PLC_NAMES:
+        for sid, _ in run_job('', [], product=True).get('series', []):
+            for tid, tn in run_job('', [], product=True, series=sid).get('types', []):
+                _PLC_NAMES[tid] = tn
+    st = (run_job(project, [{'op': 'plc_type'}]).get('steps') or [{}, {}])
+    t = st[1].get('type') if len(st) > 1 else None
+    return _PLC_NAMES.get(t, 'R04')
+
+
+CREDS = {}    # project path -> (user, password) for projects with user authentication (safety CPU)
+
+
 def run_job(project, ops, timeout=600, **extra):
     """Runs the 32-bit worker; GX Works3 runs hidden and any GX process it started is ended afterwards.
     extra job keys: create={series,type,language} (new project at `project`), product=True (+series, units)"""
     before = _gx_pids()
+    cred = CREDS.get(os.path.normcase(os.path.abspath(project))) if project else None
+    if cred and 'user' not in extra:
+        extra = dict(extra, user=cred[0], password=cred[1])
     try:
         return _run_job(project, ops, timeout, extra)
     finally:
@@ -605,8 +625,16 @@ def add(project, spec, save_as=''):
     if bad:
         return {'ok': False, 'target': target, 'error': 'invalid names (rename them): ' + '; '.join(bad), 'steps': []}
     from .project import Project as _P
-    pj = _P(project)
     try:
+        pj = _P(project)
+    except RuntimeError:     # encrypted archive (project with user authentication): ask GX Works3 for the CPU
+        pj = None
+    if pj is None:
+        cpu = plc_name(project)
+        have = {}
+    try:
+        if pj is None:
+            raise StopIteration
         cpu = pj.cpu()
         have = {x['name']: x for x in pj.pous()}
         # re-importing an existing ladder program empties it: keep its rungs unless a new body is given
@@ -620,10 +648,19 @@ def add(project, spec, save_as=''):
                     q = dict(q, body='\n\n'.join('\n'.join(r) for r in rungs))
             progs.append(q)
         spec['programs'] = progs
+    except StopIteration:
+        pass
     finally:
-        pj.close()
+        if pj is not None:
+            pj.close()
     plc = cpu if cpu and cpu != '?' else 'R04'
+    cred = CREDS.get(os.path.normcase(project))
+    if cred:
+        CREDS[os.path.normcase(target)] = cred
     with tempfile.TemporaryDirectory(prefix='gx3oif_') as d:
+        if cred:   # the staged copies keep the project's user authentication
+            for n in ['final.gx3'] + [f'stage{k}.gx3' for k in range(64)]:
+                CREDS[os.path.normcase(os.path.join(d, n))] = cred
         # importing globalVars REPLACES the whole "Global" list: merge the existing labels in first
         if spec.get('labels') or spec.get('remove_labels'):
             pre = os.path.join(d, 'pre.xml')
