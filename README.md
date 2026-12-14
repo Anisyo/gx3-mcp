@@ -38,6 +38,11 @@ python.exe. These are: `gx3_add_objects`, `gx3_rebuild`, `gx3_export_xml`, `gx3_
 `gx3_login` and `gx3_sim_test` (also needs GX Simulator3). All other tools edit the .gx3 file directly and need
 only the normal Python install.
 
+**Watch mode:** `gx3_watch(on=True, hold_seconds=3)` (or env `GX3MCP_SHOW=1`) shows the GX Works3 window
+while these tools work, opens the editors of the programs/FBs that `gx3_add_objects` adds, and keeps the window
+up for `hold_seconds` at the end. It costs about 1 s per job plus the hold time. Don't click in the window
+while a job runs.
+
 Check with `/mcp` in Claude Code: `gx3` should be connected. To allow online writes / RUN-STOP add
 `-e GX3MCP_ALLOW_PLC_WRITE=1` after `--scope user`.
 

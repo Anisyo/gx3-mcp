@@ -549,31 +549,62 @@ def plc_name(project):
 CREDS = {}    # project path -> (user, password) for projects with user authentication (safety CPU)
 
 
+SHOW = os.environ.get('GX3MCP_SHOW', '') not in ('', '0')     # watch GX Works3 work (window visible)
+SHOW_HOLD = float(os.environ.get('GX3MCP_SHOW_HOLD', '3'))      # seconds the window stays up at the end of a job
+SHOW_POUS = []                                                   # POU editors to open at the end (set per call)
+
+
 def run_job(project, ops, timeout=600, **extra):
     """Runs the 32-bit worker; GX Works3 runs hidden and any GX process it started is ended afterwards.
     extra job keys: create={series,type,language} (new project at `project`), product=True (+series, units)"""
+    tail = 0
+    if SHOW and project and ops is not None and not extra.get('product'):
+        # watch mode: show the GX Works3 window, open the POU editors that the job touches, pause at the end
+        add = [{'op': 'show_pou', 'name': n} for n in SHOW_POUS] + [{'op': 'sleep', 'sec': SHOW_HOLD}]
+        ops, tail = [{'op': 'show', 'show': 1}] + list(ops) + add, len(add)
     before = _gx_pids()
     cred = CREDS.get(os.path.normcase(os.path.abspath(project))) if project else None
     if cred and 'user' not in extra:
         extra = dict(extra, user=cred[0], password=cred[1])
     try:
-        return _run_job(project, ops, timeout, extra)
+        res = _run_job(project, ops, timeout, extra, before)
     finally:
-        for pid in _gx_pids() - before:
-            subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True)
+        _kill_new(before)
+    if tail and isinstance(res.get('steps'), list):
+        # hide the watch-mode steps: callers read the steps of their own ops by position
+        st = res['steps']
+        k = next((i for i, x in enumerate(st) if x.get('op') == 'show'), None)
+        if k is not None:
+            del st[k]
+            close = st[-1:] if st and st[-1].get('op') == 'close' else []
+            body = st[:len(st) - len(close)]
+            res['steps'] = body[:max(k, len(body) - tail)] + close
+    return res
 
 
-def _run_job(project, ops, timeout, extra=None):
+def _kill_new(before):
+    for pid in _gx_pids() - before:
+        subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True)
+
+
+def _run_job(project, ops, timeout, extra=None, before=None):
     with tempfile.TemporaryDirectory(prefix='gx3oif_') as d:
         job = os.path.join(d, 'job.json')
         json.dump(dict({'project': project, 'ops': ops}, **(extra or {})), open(job, 'w', encoding='utf-8'))
         worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'openif_worker.py')
-        r = subprocess.run([python32(), '-I', worker, job], capture_output=True, text=True, timeout=timeout)
-        line = (r.stdout.strip().splitlines() or [''])[-1]
+        out = os.path.join(d, 'out.json')
+        # no pipes and no inherited handles: a visible GX Works3 outlives the worker and would hold them open
         try:
-            return json.loads(line)
-        except ValueError:
-            return {'ok': False, 'error': (r.stdout + r.stderr)[-2000:]}
+            r = subprocess.run([python32(), '-I', worker, job, out], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=timeout,
+                               close_fds=True)
+        finally:
+            if before is not None:
+                _kill_new(before)
+        try:
+            return json.loads(open(out, encoding='utf-8').read())
+        except (OSError, ValueError):
+            return {'ok': False, 'error': f'worker ended with code {r.returncode} and no result'}
 
 
 def export_names(xml_path):
@@ -832,7 +863,12 @@ def add(project, spec, save_as=''):
                 write(final, True)
             shutil.copy2(final, target)
             # Rebuild in a fresh session: in the import session OpenIF reports false errors for SFC
-            res2 = run_job(target, [{'op': 'rebuild'}, {'op': 'save'}, {'op': 'export', 'xml': chk}])
+            # watch mode: the final session opens the editors of what was added
+            SHOW_POUS[:] = [q['name'] for k in ('programs', 'fbs', 'functions') for q in spec.get(k) or []][:6]
+            try:
+                res2 = run_job(target, [{'op': 'rebuild'}, {'op': 'save'}, {'op': 'export', 'xml': chk}])
+            finally:
+                SHOW_POUS[:] = []
             res = dict(ok=res.get('ok', True) and res2.get('ok'), steps=res.get('steps', []) + res2.get('steps', []))
         if note:
             res['note'] = note

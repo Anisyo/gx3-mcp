@@ -257,6 +257,21 @@ def _op(pr, op, out):
         pr.call(20, [POINTER(CallID), POINTER(c_ulong), POINTER(c_ulong), POINTER(c_long)],
                 byref(pr.cid), byref(t), byref(se), byref(rc))
         st.update(rc=rc_hex(rc), type=t.value, series=se.value)
+    elif k == 'show':          # show / hide the GX Works3 window of this session
+        vw = Com(VIEW_CLSID, 'IGXW3CallView')
+        rc = c_long()
+        vw.call(20, [POINTER(CallID), c_long, POINTER(c_long)], byref(pr.cid), int(op.get('show', 1)), byref(rc))
+        st.update(rc=rc_hex(rc))
+    elif k == 'show_pou':      # open a POU body editor (or its label list) in the visible window
+        vw = Com(VIEW_CLSID, 'IGXW3CallView')
+        rc = c_long()
+        if op.get('labels'):
+            vw.call(15, [POINTER(CallID), c_void_p, c_void_p, POINTER(c_long)], byref(pr.cid), bstr(op['name']),
+                    bstr(''), byref(rc))
+        else:
+            vw.call(14, [POINTER(CallID), c_void_p, c_void_p, c_void_p, POINTER(c_long)], byref(pr.cid),
+                    bstr(op['name']), bstr(''), bstr(op.get('at', '')), byref(rc))
+        st.update(rc=rc_hex(rc), name=op['name'])
     elif k in ('sim_start', 'sim_stop'):
         vw = Com(VIEW_CLSID, 'IGXW3CallView')
         rc = c_long()
@@ -372,4 +387,7 @@ if __name__ == '__main__':
         res = run(json.load(open(sys.argv[1], encoding='utf-8')))
     except Exception as ex:  # report instead of a traceback on stdout
         res = {'ok': False, 'error': f'{type(ex).__name__}: {ex}'}
+    if len(sys.argv) > 2:      # result file (the caller does not use a pipe: GX may outlive this process)
+        with open(sys.argv[2], 'w', encoding='utf-8') as f:
+            f.write(json.dumps(res))
     print(json.dumps(res))

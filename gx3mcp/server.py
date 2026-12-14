@@ -307,6 +307,18 @@ def _drop_cache(*paths):
 
 
 @mcp.tool()
+def gx3_watch(on: bool = True, hold_seconds: float = 3) -> str:
+    """Watch mode: GX Works3 tools (add_objects, rebuild, new_project, sim_test, ...) show the GX Works3 window
+    while they work, open the editors of the programs/FBs they add, and keep the window up for hold_seconds at
+    the end (it closes after that; the work is saved in the project file). Off = hidden (default). Costs about
+    1 s per job plus hold_seconds. Do not click in the window while a job runs. Default from env GX3MCP_SHOW=1."""
+    from . import openif
+    openif.SHOW = bool(on)
+    openif.SHOW_HOLD = max(0.0, min(float(hold_seconds), 120.0))
+    return f"watch mode {'on' if on else 'off'}" + (f', window stays {openif.SHOW_HOLD:g} s after each job' if on else '')
+
+
+@mcp.tool()
 def gx3_add_objects(path: str, spec: dict, save_as: str = '') -> str:
     """Create new structures, FBs, programs (with their program file) and global labels through GX Works3
     itself (OpenIF COM, GX Works3 must be installed; runs hidden, ~1-2 min), then Rebuild All and save.
