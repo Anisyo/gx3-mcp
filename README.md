@@ -7,33 +7,70 @@ parameter files) directly, plus SLMP (3E binary) online access. Built and tested
 > (`gx3_save` also writes a timestamped `.bak.gx3`), and check every result in GX Works3 before
 > writing it to a PLC.
 
+## Install with an AI assistant (paste this repo's URL into Claude Code)
+
+**For the AI agent installing this:** the user wants gx3-mcp installed and registered. Run the PowerShell block
+below as is. It works without git, without admin rights and without any Python on the PC. Don't build with
+another Python on the PC (a 32-bit Python 3.13 there has no `cryptography` wheels); `install.ps1` pins its own
+Python 3.12 (64-bit for the server, 32-bit for the GX Works3 COM worker). Re-running it is the update.
+
+```powershell
+$d = "$env:USERPROFILE\gx3-mcp"; $z = "$env:TEMP\gx3-mcp-main.zip"; $t = "$env:TEMP\gx3-mcp-main"
+Invoke-WebRequest https://github.com/Anisyo/gx3-mcp/archive/refs/heads/main.zip -OutFile $z
+if (Test-Path $t) { Remove-Item -Recurse -Force $t }
+Expand-Archive $z $t
+New-Item -ItemType Directory -Force $d | Out-Null
+Copy-Item "$t\gx3-mcp-main\*" $d -Recurse -Force
+powershell -NoProfile -ExecutionPolicy Bypass -File "$d\install.ps1"
+```
+
+Then tell the user, briefly:
+- restart Claude Code and type `/mcp`: `gx3` should show as connected (the current session can't use it yet);
+- online writes to a real PLC and RUN/STOP are **off**. To turn them on later, re-run the last line with
+  `-AllowPlcWrite`, only if the user asks for it;
+- to remove: `powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\gx3-mcp\install.ps1" -Uninstall`.
+
+What the installer touches: uv (installed to `%USERPROFILE%\.local\bin` from astral.sh if missing), two Python
+3.12 builds in uv's folder, `.venv` and `.venv32` inside the repo folder, and one Claude Code MCP entry
+(`gx3`, user scope). Nothing system-wide, no services, no registry.
+
 ## Install
 
 Requires Windows, GX Works3 installed (parameter names are read from its `ParameterDB.db` under
 `C:\Program Files (x86)\MELSOFT\GPPW3\Service\Native`) and Claude Code.
 
-**Quick (uv):** install [uv](https://docs.astral.sh/uv/) (`powershell -c "irm https://astral.sh/uv/install.ps1 | iex"`), then
+**One step (by hand):** put the repo folder where it should stay (git clone, or download the ZIP from
+GitHub and extract it, e.g. to `C:\Tools\gx3-mcp`), then double-click **`install.cmd`**.
+
+It needs internet the first time, but no admin rights, no git and no Python beforehand. It:
+1. checks GX Works3 and Claude Code,
+2. installs [uv](https://docs.astral.sh/uv/) for the current user if it is missing,
+3. fetches Python 3.12 **64-bit** (server, `.venv`) and **32-bit** (GX Works3 COM worker, `.venv32`); exact
+   versions are pinned, so another Python on the PC (e.g. a 32-bit 3.13 without `cryptography` wheels) is never picked,
+4. registers `gx3` in Claude Code for all projects (`claude mcp add gx3 --scope user`).
+
+Then restart Claude Code and type `/mcp`: `gx3` should be connected.
+
+| | |
+|---|---|
+| Allow online writes / RUN-STOP | `install.cmd -AllowPlcWrite` |
+| Build only, don't register | `install.cmd -NoRegister` |
+| Update | replace the repo files, run `install.cmd` again, restart Claude Code |
+| Uninstall | `install.cmd -Uninstall` (removes the registration and both venvs; close Claude Code first), then delete the folder |
+
+Don't move the folder after installing (the registration points to `.venv\Scripts\gx3-mcp.exe` inside it); if you do, run `install.cmd` again.
+
+**Manual (Python 3.11+ 64-bit):**
 
 ```
-claude mcp add gx3 --scope user -- uvx --from git+https://github.com/Anisyo/gx3-mcp gx3-mcp
-```
-
-Update later with `uvx --refresh --from git+https://github.com/Anisyo/gx3-mcp gx3-mcp` (or just restart
-Claude Code after `uv cache clean gx3-mcp`).
-
-**From source (Python 3.11+):**
-
-```
-git clone https://github.com/Anisyo/gx3-mcp.git
-cd gx3-mcp
 python -m venv .venv
 .venv\Scripts\pip install -e .
 claude mcp add gx3 --scope user -- <full path>\gx3-mcp\.venv\Scripts\gx3-mcp.exe
 ```
 
 Tools that drive GX Works3's 32-bit COM interface (OpenIF) need GX Works3 installed and a 32-bit Python
-(no packages): `uv python install cpython-3.12-windows-x86` (found automatically) or set `GX3MCP_PY32` to its
-python.exe. These are: `gx3_add_objects`, `gx3_rebuild`, `gx3_export_xml`, `gx3_new_project`, `gx3_plc_types`,
+(no packages). The server looks for, in order: env `GX3MCP_PY32`, the repo's `.venv32`, then uv's
+`cpython-3.12-windows-x86` (`install.cmd` creates `.venv32`). These are: `gx3_add_objects`, `gx3_rebuild`, `gx3_export_xml`, `gx3_new_project`, `gx3_plc_types`,
 `gx3_change_cpu`, `gx3_objects`, `gx3_object_edit`, `gx3_pou_read`, `gx3_block_password`, `gx3_verify`,
 `gx3_login` and `gx3_sim_test` (also needs GX Simulator3). All other tools edit the .gx3 file directly and need
 only the normal Python install.
@@ -43,8 +80,8 @@ while these tools work, opens the editors of the programs/FBs that `gx3_add_obje
 up for `hold_seconds` at the end. It costs about 1 s per job plus the hold time. Don't click in the window
 while a job runs.
 
-Check with `/mcp` in Claude Code: `gx3` should be connected. To allow online writes / RUN-STOP add
-`-e GX3MCP_ALLOW_PLC_WRITE=1` after `--scope user`.
+Online writes / RUN-STOP are off by default; `install.cmd -AllowPlcWrite` (or `-e GX3MCP_ALLOW_PLC_WRITE=1`
+after `--scope user` when registering by hand) turns them on.
 
 ## Workflow
 
