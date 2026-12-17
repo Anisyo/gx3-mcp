@@ -119,7 +119,11 @@ def diagram_sync(root, base='R35B', power='R61P'):
     c = sqlite3.connect(db)
     c.row_factory = sqlite3.Row
     objs = {r['ObjectID']: r for r in c.execute('select * from Object')}
-    old = [i for i, r in objs.items() if r['ObjectType'] in (OBJ_POWER, OBJ_BASE)]
+    slot = {r['ObjectID']: r['SlotNumber'] for r in c.execute('select ObjectID, SlotNumber from Unit')}
+    # ObjectType 1 is NOT only the power supply: plain I/O modules (RX42C4, RY42NT2P ...) are type 1 too.
+    # The power supply is the type-1 object in Unit slot 1 (bug 15-Dec-26: I/O modules were deleted as "power").
+    power_ids = [i for i, r in objs.items() if r['ObjectType'] == OBJ_POWER and slot.get(i) == 1]
+    old = [i for i, r in objs.items() if r['ObjectType'] == OBJ_BASE] + power_ids
     for t in ('Object', 'Unit', 'BaseUnit', 'ParameterUnit', 'PropertyConnectionPoint', 'PropertyProfile'):
         c.executemany(f'delete from "{t}" where ObjectID=?', [(i,) for i in old])
     cpu = [i for i, r in objs.items() if r['ObjectType'] == OBJ_CPU]
@@ -127,7 +131,9 @@ def diagram_sync(root, base='R35B', power='R61P'):
         raise ValueError('no CPU in UnitConfig.dat')
     cpu = cpu[0]
     start = {r['ObjectID']: r['StartIO'] for r in c.execute('select ObjectID, StartIO from ParameterUnit where Identificationkey=0')}
-    mods = sorted((i for i, r in objs.items() if r['ObjectType'] == OBJ_MODULE), key=lambda i: (start.get(i, 0), i))
+    mods = [i for i, r in objs.items() if i not in old and i != cpu and r['ObjectType'] in (OBJ_MODULE, OBJ_POWER)]
+    # keep the slot order the diagram already had (slot 3.. = I/O slots); modules without a slot go last by start I/O
+    mods.sort(key=lambda i: (slot.get(i) or 999, start.get(i, 0), i))
     code, slots = BASES[base]
     if len(mods) > slots:
         raise ValueError(f'{len(mods)} modules do not fit {base} ({slots} slots)')
